@@ -10,7 +10,7 @@ from config import Config
 from services.brd_cache import get_cached_brd, save_brd_cache, check_brd_freshness, delete_cached_brd
 from services.code_edits_cache import save_code_edits
 from services.github_files import _parse_github_url
-from services.llm_provider import get_provider
+from services.llm_provider import get_provider, get_model_from_request
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +127,7 @@ def program_brd():
         user_prompt = f"Repository: {repo_url}\n{user_prompt}"
 
     try:
-        provider = get_provider(Config)
+        provider = get_provider(Config, model_override=get_model_from_request())
 
         if hasattr(provider, "client") and hasattr(provider, "model"):
             # Anthropic provider

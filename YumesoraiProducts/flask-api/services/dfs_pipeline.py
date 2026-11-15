@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 
 from config import Config
 from services.github_files import list_repo_files, fetch_repo_sources
-from services.llm_provider import get_provider
+from services.llm_provider import get_provider, get_model_from_request
 from services.prompt_builder import (
     build_system_prompt,
     build_user_prompt,
@@ -323,7 +323,7 @@ def _llm_correction_loop(
         )
 
         try:
-            provider = get_provider(provider_config or Config)
+            provider = get_provider(provider_config or Config, model_override=get_model_from_request())
             system_prompt = build_system_prompt()
             llm_result = provider.analyze(system_prompt, prompt)
         except Exception as e:
@@ -522,7 +522,7 @@ def _run_llm_only(
 ) -> dict:
     """Legacy LLM-only mode: runs LLM analysis without static-first flow."""
     _log_stage("2_llm", "started")
-    provider = get_provider(provider_config or Config)
+    provider = get_provider(provider_config or Config, model_override=get_model_from_request())
     system_prompt = build_system_prompt()
     user_prompt = build_user_prompt(repo_url, "github", None, sources)
     llm_graph = provider.analyze(system_prompt, user_prompt)

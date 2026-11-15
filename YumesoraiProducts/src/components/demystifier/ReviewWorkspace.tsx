@@ -3,6 +3,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
+import { useTestingMode } from './TestingModeContext';
 
 // ---------------------------------------------------------------------------
 // Types (shared by ReviewCard and ReviewWorkspace)
@@ -327,6 +328,7 @@ interface ReviewWorkspaceProps {
 // Component
 // ---------------------------------------------------------------------------
 export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commitSha, commitDate, branch, onDisconnect }: ReviewWorkspaceProps) {
+  const { testingMode } = useTestingMode();
   // Derived data from pre-fetched sources
   const fileTree = useMemo(() => buildFileTree(initialSources), [initialSources]);
   const initialFileContents = useMemo(() => {
@@ -568,6 +570,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           file_path: selectedFile,
           repo_url: repoUrl,
           start_line: startLine,
+          ...(testingMode && { testing_mode: true }),
         }),
       });
 
@@ -617,6 +620,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           file_path: oldReview.filePath,
           repo_url: repoUrl,
           start_line: oldReview.startLine,
+          ...(testingMode && { testing_mode: true }),
         }),
       });
 
@@ -709,6 +713,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           repo_url: repoUrl,
           commit_sha: commitSha,
           branch,
+          ...(testingMode && { testing_mode: true }),
         }),
       });
 

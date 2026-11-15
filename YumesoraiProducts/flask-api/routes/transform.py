@@ -18,7 +18,7 @@ from services.transform_edits_cache import (
     save_transform_edits,
 )
 from services.github_files import _parse_github_url
-from services.llm_provider import get_provider
+from services.llm_provider import get_provider, get_model_from_request
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +239,7 @@ def transform():
         user_prompt = f"Repository: {repo_url}\n{user_prompt}"
 
     try:
-        provider = get_provider(Config)
+        provider = get_provider(Config, model_override=get_model_from_request())
 
         if hasattr(provider, "client") and hasattr(provider, "model"):
             # Anthropic provider

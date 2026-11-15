@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { ProductSwitcher } from './ProductSwitcher';
 import { TaskTray } from './background-tasks/TaskTray';
+import { useTestingMode } from './TestingModeContext';
 
 interface TopBarProps {
   activeProduct: 'demystifier' | 'codeflux' | 'transformer' | 'business-review' | 'rad';
@@ -14,6 +15,7 @@ interface TopBarProps {
 
 export function TopBar({ activeProduct, onProductChange, searchValue, onSearchChange, showSearch }: TopBarProps) {
   const [role, setRole] = useState<'dev' | 'ba'>('dev');
+  const { testingMode, setTestingMode } = useTestingMode();
 
   return (
     <div className="flex items-center justify-between h-12 px-4 bg-[#0c1018] border-b border-[#1e2736]">
@@ -40,9 +42,21 @@ export function TopBar({ activeProduct, onProductChange, searchValue, onSearchCh
         </div>
       )}
 
-      {/* Right: Task Tray + Role Toggle + User */}
+      {/* Right: Task Tray + Testing Toggle + Role Toggle + User */}
       <div className="flex items-center gap-4">
         <TaskTray />
+        <button
+          onClick={() => setTestingMode(!testingMode)}
+          className={`px-3 py-1 text-[10.5px] font-medium rounded-md border transition-colors ${
+            testingMode
+              ? 'bg-[#1c1428] text-[#a78bfa] border-[#a78bfa40]'
+              : 'bg-[#111823] text-[#5b6577] border-[#232c3c] hover:text-[#7a869a]'
+          }`}
+          style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+          title={testingMode ? 'Testing mode ON — using Haiku model' : 'Testing mode OFF — using production model'}
+        >
+          TEST
+        </button>
         <div className="flex rounded-md overflow-hidden border border-[#232c3c]">
           <button
             onClick={() => setRole('dev')}

@@ -245,7 +245,10 @@ def run_transform_loop(
         return
 
     client = anthropic.Anthropic(api_key=api_key)
-    model = getattr(Config, "ANTHROPIC_MODEL", "claude-sonnet-4-6")
+    # Respect testing_mode from the request if present
+    from services.llm_provider import get_model_from_request
+    model_override = get_model_from_request()
+    model = model_override or getattr(Config, "ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
     # Resolve runner
     runner_lang = target_lang if target_lang != "microservices" else "java"

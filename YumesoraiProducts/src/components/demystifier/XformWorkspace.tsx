@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useTestingMode } from './TestingModeContext';
 
 interface SourceFile {
   path: string;
@@ -326,6 +327,7 @@ export function XformWorkspace({
   targetDb,
   onBack,
 }: XformWorkspaceProps) {
+  const { testingMode } = useTestingMode();
   const programs = deriveProgramList(sources);
 
   const [stage, setStage] = useState<Stage>('plan');
@@ -475,6 +477,7 @@ export function XformWorkspace({
             branch,
             target_lang: targetLang,
             target_db: targetDb,
+            ...(testingMode && { testing_mode: true }),
           }),
         });
 
@@ -634,6 +637,7 @@ export function XformWorkspace({
           test_input: result.testInput,
           expected_output: result.expectedOutput,
           max_iterations: 5,
+          ...(testingMode && { testing_mode: true }),
         }),
         signal: controller.signal,
       });
@@ -808,6 +812,7 @@ export function XformWorkspace({
           modern_source: result.editedModernSource || result.modernSource,
           target_lang: langLabel,
           program_name: program.name,
+          ...(testingMode && { testing_mode: true }),
         }),
       });
       if (!res.ok) {

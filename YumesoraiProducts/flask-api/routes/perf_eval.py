@@ -7,7 +7,7 @@ import re
 from flask import Blueprint, jsonify, request
 
 from config import Config
-from services.llm_provider import get_provider
+from services.llm_provider import get_provider, get_model_from_request
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ def perf_eval():
     )
 
     try:
-        provider = get_provider(Config)
+        provider = get_provider(Config, model_override=get_model_from_request())
 
         if hasattr(provider, "client") and hasattr(provider, "model"):
             collected = []

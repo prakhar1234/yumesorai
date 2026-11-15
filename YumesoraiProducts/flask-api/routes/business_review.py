@@ -5,7 +5,7 @@ import logging
 from flask import Blueprint, jsonify, request
 
 from config import Config
-from services.llm_provider import get_provider
+from services.llm_provider import get_provider, get_model_from_request
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ def business_review():
         user_prompt = f"Repository: {repo_url}\n{user_prompt}"
 
     try:
-        provider = get_provider(Config)
+        provider = get_provider(Config, model_override=get_model_from_request())
         # Use the provider's analyze method but we only need text, not JSON.
         # Call the underlying client directly for a simple text response.
         if hasattr(provider, "client") and hasattr(provider, "model"):
