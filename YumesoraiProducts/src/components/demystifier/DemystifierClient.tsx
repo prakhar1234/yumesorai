@@ -14,6 +14,10 @@ import type { DemystifierScanResult } from './background-tasks/types';
 
 type ViewState = 'input' | 'graph' | 'architecture';
 
+// Prefix for source-map entries keyed by full file path (distinct from the
+// legacy name keys that the graph views use to decide if a node has source).
+const PATH_KEY = '@path:';
+
 export function DemystifierClient() {
   const router = useRouter();
   const [view, setView] = useState<ViewState>('input');
@@ -133,11 +137,12 @@ export function DemystifierClient() {
             body: JSON.stringify({ repo_url: url, branch }),
           });
           if (srcResp.ok) {
-            const srcData: { sources?: { name: string; content: string }[] } = await srcResp.json();
+            const srcData: { sources?: { name: string; path?: string; content: string }[] } = await srcResp.json();
             if (srcData.sources) {
               srcData.sources.forEach((s) => {
                 const baseName = s.name.replace(/\.[^.]+$/, '').toUpperCase();
                 sourcesMap[baseName] = s.content;
+                if (s.path) sourcesMap[PATH_KEY + s.path] = s.content;
               });
             }
           }
@@ -170,12 +175,13 @@ export function DemystifierClient() {
       body: JSON.stringify({ repo_url: repoUrl, branch: repoBranch }),
     })
       .then(res => res.ok ? res.json() : null)
-      .then((data: { sources?: { name: string; content: string }[] } | null) => {
+      .then((data: { sources?: { name: string; path?: string; content: string }[] } | null) => {
         if (!data?.sources) return;
         const map: Record<string, string> = {};
-        data.sources.forEach((s: { name: string; content: string }) => {
+        data.sources.forEach((s: { name: string; path?: string; content: string }) => {
           const baseName = s.name.replace(/\.[^.]+$/, '').toUpperCase();
           map[baseName] = s.content;
+          if (s.path) map[PATH_KEY + s.path] = s.content;
         });
         setSources(map);
       })
@@ -198,10 +204,12 @@ export function DemystifierClient() {
     setSourceViewNodeId(nodeId);
   }, []);
 
-  // Find source content for a node — try exact ID match, then label match
+  // Find source content for a node — exact file path first (several files can
+  // share a name, e.g. COSGN00.bms and COSGN00.CPY), then ID, then label.
   const getSourceForNode = useCallback((nodeId: string): string | null => {
-    if (sources[nodeId]) return sources[nodeId];
     const node = graphData?.nodes.find(n => n.id === nodeId);
+    if (node?.path && sources[PATH_KEY + node.path]) return sources[PATH_KEY + node.path];
+    if (sources[nodeId]) return sources[nodeId];
     if (node) {
       const label = node.label.toUpperCase();
       if (sources[label]) return sources[label];

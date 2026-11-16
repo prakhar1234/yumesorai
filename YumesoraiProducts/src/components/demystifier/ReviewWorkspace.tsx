@@ -4,6 +4,7 @@ import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { useTestingMode } from './TestingModeContext';
+import { ScanSummary, type ScanSummaryData } from './ScanSummary';
 
 // ---------------------------------------------------------------------------
 // Types (shared by ReviewCard and ReviewWorkspace)
@@ -231,7 +232,7 @@ interface FileEntry {
   name: string;
   path: string;
   loc: number;
-  type: 'cbl' | 'cpy' | 'jcl' | 'bms';
+  type: 'cbl' | 'cpy' | 'jcl' | 'bms' | 'other';
 }
 
 interface FolderEntry {
@@ -248,6 +249,21 @@ interface SourceFile {
 }
 
 // ---------------------------------------------------------------------------
+// Map the scanner's file type to the tree's display type. Only COBOL programs
+// map to 'cbl' (they get the BRD action); new mainframe artifacts such as DDL,
+// CSD or IMS definitions are 'other' instead of being mistaken for programs.
+// ---------------------------------------------------------------------------
+function fileTypeFor(src: SourceFile): FileEntry['type'] {
+  switch (src.type) {
+    case 'program': return 'cbl';
+    case 'copybook': return 'cpy';
+    case 'job': return 'jcl';
+    case 'screen': return 'bms';
+    default: return 'other';
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Build file tree from source files
 // ---------------------------------------------------------------------------
 function buildFileTree(sources: SourceFile[]): FolderEntry[] {
@@ -261,11 +277,7 @@ function buildFileTree(sources: SourceFile[]): FolderEntry[] {
       folders.set(dir, []);
     }
 
-    const ext = src.ext.toLowerCase();
-    const fileType: FileEntry['type'] = ext === '.cpy' ? 'cpy'
-      : ext === '.jcl' ? 'jcl'
-      : ext === '.bms' ? 'bms'
-      : 'cbl';
+    const fileType = fileTypeFor(src);
 
     folders.get(dir)!.push({
       name: src.path.split('/').pop() || src.name,
@@ -321,13 +333,14 @@ interface ReviewWorkspaceProps {
   commitSha: string;
   commitDate: string;
   branch: string;
+  scanSummary?: ScanSummaryData | null;
   onDisconnect: () => void;
 }
 
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
-export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commitSha, commitDate, branch, onDisconnect }: ReviewWorkspaceProps) {
+export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commitSha, commitDate, branch, scanSummary, onDisconnect }: ReviewWorkspaceProps) {
   const { testingMode } = useTestingMode();
   // Derived data from pre-fetched sources
   const fileTree = useMemo(() => buildFileTree(initialSources), [initialSources]);
@@ -917,7 +930,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
             className="text-[11px] text-[#9fb0c6] mt-1 truncate"
             style={{ fontFamily: "'IBM Plex Mono', monospace" }}
           >
-            {repoUrl.replace(/^https?:\/\//, '').replace(/^github\.com\//, '')}
+            {repoUrl.replace(/^https?:\/\//, '').replace(/^github\.com\//, '').replace(/\/+$/, '').replace(/\.git$/, '')}
           </p>
           <div className="flex items-center gap-1.5 mt-1 flex-wrap">
             <span
@@ -941,6 +954,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               </span>
             )}
           </div>
+          <ScanSummary summary={scanSummary} />
         </div>
 
         <div className="flex-1 overflow-y-auto py-2">

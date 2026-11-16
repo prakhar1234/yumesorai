@@ -5,18 +5,9 @@ import logging
 
 from flask import Blueprint, jsonify, request
 
-from services.github_files import (
-    _parse_github_url,
-    fetch_repo_sources,
-    get_latest_commit_info,
-    list_branches,
-)
-from services.source_cache import (
-    get_cache_metadata,
-    get_cached_sources,
-    is_cache_fresh,
-    save_sources_cache,
-)
+from services.github_files import _parse_github_url, list_branches
+from services.repo_sources import get_repo_sources
+from services.source_cache import get_cache_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -97,56 +88,21 @@ def get_sources():
     if url_branch and branch == "main":
         branch = url_branch
 
-    # Check cache (skip if force_refresh is requested)
-    if not force_refresh:
-        cached = get_cached_sources(owner, repo, branch)
-        if cached:
-            cached_sha = cached.get("commit_sha", "")
-            cached_commit_date = cached.get("commit_date", "")
-            if is_cache_fresh(cached_sha, cached_commit_date, owner, repo, branch):
-                logger.info("Serving cached sources for %s/%s@%s", owner, repo, branch)
-                return jsonify({
-                    "sources": cached["sources"],
-                    "branch": branch,
-                    "commit_sha": cached_sha,
-                    "commit_date": cached_commit_date,
-                    "fetched_at": cached.get("fetched_at", ""),
-                    "cached": True,
-                    "file_count": len(cached["sources"]),
-                })
-
-    # Fetch fresh sources
     try:
-        sources = fetch_repo_sources(repo_url, branch=branch, max_chars=None)
+        result = get_repo_sources(repo_url, branch, force_refresh=bool(force_refresh))
     except Exception as e:
         logger.error(
             "Failed to fetch sources for %s/%s@%s: %s", owner, repo, branch, e
         )
         return jsonify({"error": f"Failed to fetch sources: {e}"}), 502
 
-    # Get current commit info (SHA + timestamp)
-    commit_sha = "unknown"
-    commit_date = ""
-    try:
-        commit_info = get_latest_commit_info(owner, repo, branch)
-        commit_sha = commit_info["sha"]
-        commit_date = commit_info["date"]
-    except Exception:
-        pass
-
-    # Save to cache
-    try:
-        save_sources_cache(owner, repo, branch, commit_sha, sources, commit_date=commit_date)
-    except Exception as e:
-        logger.warning(
-            "Failed to save cache for %s/%s@%s: %s", owner, repo, branch, e
-        )
-
     return jsonify({
-        "sources": sources,
-        "branch": branch,
-        "commit_sha": commit_sha,
-        "commit_date": commit_date,
-        "cached": False,
-        "file_count": len(sources),
+        "sources": result["sources"],
+        "branch": result["branch"],
+        "commit_sha": result["commit_sha"],
+        "commit_date": result["commit_date"],
+        "fetched_at": result["fetched_at"],
+        "cached": result["cached"],
+        "file_count": len(result["sources"]),
+        "scan_summary": result["scan_summary"],
     })

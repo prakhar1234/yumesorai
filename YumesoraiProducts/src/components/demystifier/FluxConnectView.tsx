@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useCallback, useRef, useEffect } from 'react';
+import type { ScanSummaryData } from './ScanSummary';
 
 const FEATURES = [
   { title: 'Impact Preview', desc: 'Edit COBOL code with real-time impact preview across programs and copybooks', icon: '⚡' },
@@ -26,6 +27,7 @@ interface SourcesResult {
   cached: boolean;
   commit_sha: string;
   commit_date: string;
+  scan_summary?: ScanSummaryData | null;
 }
 
 interface FluxConnectViewProps {
@@ -187,6 +189,7 @@ export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
         cached: data.cached ?? false,
         commit_sha: data.commit_sha || 'unknown',
         commit_date: data.commit_date || '',
+        scan_summary: data.scan_summary ?? null,
       };
 
       if (result.sources.length === 0) {

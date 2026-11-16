@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { TopBar } from './TopBar';
 import { FluxConnectView } from './FluxConnectView';
 import { FluxWorkspace } from './FluxWorkspace';
+import type { ScanSummaryData } from './ScanSummary';
 
 interface SourceFile {
   path: string;
@@ -19,6 +20,7 @@ interface SourcesResult {
   cached: boolean;
   commit_sha: string;
   commit_date: string;
+  scan_summary?: ScanSummaryData | null;
 }
 
 export function CodeFluxClient() {
@@ -63,6 +65,7 @@ export function CodeFluxClient() {
           branch={branch}
           initialSources={sourcesRef.current!.sources}
           initialCached={sourcesRef.current!.cached}
+          scanSummary={sourcesRef.current!.scan_summary}
           onDisconnect={handleDisconnect}
         />
       )}

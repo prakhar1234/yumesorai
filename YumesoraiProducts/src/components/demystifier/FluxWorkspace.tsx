@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useCallback, useMemo } from 'react';
+import { ScanSummary, type ScanSummaryData } from './ScanSummary';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -39,11 +40,12 @@ function buildFileTree(sources: SourceFile[]): FolderEntry[] {
       folders.set(dir, []);
     }
 
-    const ext = src.ext.toLowerCase();
-    const fileType = ext === '.cpy' ? 'cpy'
-      : ext === '.jcl' ? 'jcl'
-      : ext === '.bms' ? 'bms'
-      : 'cbl';
+    // Display type from the scanner's file type; unknown artifacts are not programs.
+    const fileType = src.type === 'program' ? 'cbl'
+      : src.type === 'copybook' ? 'cpy'
+      : src.type === 'job' ? 'jcl'
+      : src.type === 'screen' ? 'bms'
+      : 'other';
 
     folders.get(dir)!.push({
       name: src.path.split('/').pop() || src.name,
@@ -129,10 +131,11 @@ interface FluxWorkspaceProps {
   branch: string;
   initialSources: SourceFile[];
   initialCached: boolean;
+  scanSummary?: ScanSummaryData | null;
   onDisconnect: () => void;
 }
 
-export function FluxWorkspace({ repoUrl, branch, initialSources, initialCached, onDisconnect }: FluxWorkspaceProps) {
+export function FluxWorkspace({ repoUrl, branch, initialSources, initialCached, scanSummary, onDisconnect }: FluxWorkspaceProps) {
   // Derived data from pre-fetched sources
   const fileTree = useMemo(() => buildFileTree(initialSources), [initialSources]);
   const fileContents = useMemo(() => {
@@ -221,7 +224,7 @@ export function FluxWorkspace({ repoUrl, branch, initialSources, initialCached, 
             className="text-[11px] text-[#9fb0c6] mt-1 truncate"
             style={{ fontFamily: "'IBM Plex Mono', monospace" }}
           >
-            {repoUrl.replace(/^https?:\/\//, '').replace(/^github\.com\//, '')}
+            {repoUrl.replace(/^https?:\/\//, '').replace(/^github\.com\//, '').replace(/\/+$/, '').replace(/\.git$/, '')}
           </p>
           <div className="flex items-center gap-2 mt-1">
             <span
@@ -241,6 +244,7 @@ export function FluxWorkspace({ repoUrl, branch, initialSources, initialCached, 
               {initialCached ? 'Cached' : 'Fresh'}
             </span>
           </div>
+          <ScanSummary summary={scanSummary} />
         </div>
 
         {/* File tree */}

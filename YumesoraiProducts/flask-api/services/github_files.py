@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from urllib.parse import quote, urlparse
 
@@ -15,14 +17,51 @@ logger = logging.getLogger(__name__)
 # Dedicated logger whose WARNING+ output is written to data/logs/github_fetch.log
 gh_logger = logging.getLogger("github_fetch")
 
-# Extensions we care about and their corresponding node types
+# Extensions we care about and their corresponding node types.
+# Where an existing type fits, it is reused so the static parsers do real work:
+# DCLGEN members are copybooks, JCL procedures are parsed like jobs, and DDL
+# defines DB2 tables. The remaining mainframe artifacts get their own types.
 COBOL_EXTENSIONS: dict[str, str] = {
     ".cbl": "program",
     ".cob": "program",
     ".cpy": "copybook",
+    ".dcl": "copybook",     # DB2 DCLGEN (EXEC SQL INCLUDE)
     ".jcl": "job",
+    ".prc": "job",          # JCL procedure
+    ".proc": "job",         # JCL procedure
     ".bms": "screen",
+    ".ddl": "table",        # DB2 table / index DDL
+    ".ctl": "control",      # utility / DB2 control cards
+    ".csd": "cics",         # CICS resource definitions
+    ".dbd": "ims",          # IMS database definition
+    ".psb": "ims",          # IMS program specification block
+    ".asm": "assembler",    # assembler source
+    ".mac": "macro",        # assembler macro
 }
+
+# Reasons reported for repository files that are intentionally not scanned.
+_EXCLUDED_BY_EXT: dict[str, str] = {
+    **{e: "Data file" for e in (".ps", ".dat", ".txt", ".csv", ".init", ".vsam", ".ebcdic")},
+    **{e: "Documentation" for e in (".md", ".rst", ".pdf", ".doc", ".docx", ".html", ".htm")},
+    **{e: "Image / diagram" for e in (".png", ".jpg", ".jpeg", ".gif", ".svg", ".bmp", ".drawio", ".vsdx")},
+    **{e: "Script / tooling" for e in (".sh", ".bat", ".cmd", ".ps1", ".py", ".awk", ".template", ".yml", ".yaml", ".json", ".xml")},
+    **{e: "Archive / binary" for e in (".zip", ".tar", ".gz", ".tgz", ".jar", ".war", ".exe", ".dll", ".so")},
+    **{e: "Batch scheduler definition" for e in (".ca7", ".controlm")},
+}
+_REPO_META_NAMES = {"LICENSE", "NOTICE", ".GITIGNORE", ".GITATTRIBUTES", ".GITKEEP", "README", "LINKS", "CODEOWNERS"}
+
+
+def classify_excluded_file(path: str, size: int | None) -> str:
+    """Return a human-readable reason why a repository file is not scanned."""
+    p = PurePosixPath(path)
+    if p.name.upper() in _REPO_META_NAMES:
+        return "Repository metadata"
+    if size == 0:
+        return "Empty file"
+    reason = _EXCLUDED_BY_EXT.get(p.suffix.lower())
+    if reason:
+        return reason
+    return "Unsupported file type"
 
 # Name suffixes for extensionless files (common in AS/400 and mainframe repos)
 _EXTENSIONLESS_SUFFIXES: dict[str, str] = {
@@ -281,12 +320,16 @@ def list_repo_files(repo_url: str, branch: str = "HEAD") -> dict:
         )
         raise
 
-    tree = resp.json().get("tree", [])
+    tree_json = resp.json()
+    tree = tree_json.get("tree", [])
 
     files = []
+    excluded = []
+    repo_total_files = 0
     for item in tree:
         if item.get("type") != "blob":
             continue
+        repo_total_files += 1
         path = item["path"]
         p = PurePosixPath(path)
         ext = p.suffix.lower()
@@ -299,7 +342,8 @@ def list_repo_files(repo_url: str, branch: str = "HEAD") -> dict:
                 "ext": ext,
                 "type": COBOL_EXTENSIONS[ext],
             })
-        elif not ext:
+            continue
+        if not ext:
             # Extensionless file — try to classify by name or directory
             node_type = _classify_extensionless(path)
             if node_type is not None:
@@ -310,11 +354,150 @@ def list_repo_files(repo_url: str, branch: str = "HEAD") -> dict:
                     "ext": "",
                     "type": node_type,
                 })
+                continue
+        excluded.append({"path": path, "reason": classify_excluded_file(path, item.get("size"))})
 
     return {
         "files": files,
         "total_files": len(files),
+        # Every other file in the repository, with the reason it is not scanned.
+        "excluded": excluded,
+        "repo_total_files": repo_total_files,
+        "tree_truncated": bool(tree_json.get("truncated", False)),
     }
+
+
+_DOWNLOAD_WORKERS = 8
+_thread_local = threading.local()
+
+
+def _session() -> requests.Session:
+    """One keep-alive session per worker thread (Session is not thread-safe)."""
+    sess = getattr(_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _thread_local.session = sess
+    return sess
+
+
+def _download_file(owner: str, repo: str, branch: str, f: dict, raw_headers: dict) -> str | None:
+    """Download one file's raw text. Returns None (and logs) on failure."""
+    # raw.githubusercontent.com serves plain text, no base64 decoding needed
+    encoded_path = quote(f["path"], safe="/")
+    raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{encoded_path}"
+    try:
+        resp = _session().get(raw_url, headers=raw_headers, timeout=15)
+        resp.raise_for_status()
+        return resp.text
+    except requests.HTTPError as e:
+        status = e.response.status_code if e.response is not None else "N/A"
+        gh_logger.error(
+            "File download failed | repo=%s/%s | file=%s | status=%s | error=%s",
+            owner, repo, f["path"], status, e,
+        )
+    except requests.Timeout:
+        gh_logger.error(
+            "File download timed out | repo=%s/%s | file=%s | timeout=15s",
+            owner, repo, f["path"],
+        )
+    except requests.ConnectionError as e:
+        gh_logger.error(
+            "Connection lost during download | repo=%s/%s | file=%s | error=%s",
+            owner, repo, f["path"], e,
+        )
+    except Exception as e:
+        gh_logger.error(
+            "Unexpected error downloading file | repo=%s/%s | file=%s | type=%s | error=%s",
+            owner, repo, f["path"], type(e).__name__, e,
+        )
+    return None
+
+
+def fetch_repo_sources_with_manifest(
+    repo_url: str,
+    branch: str = "HEAD",
+    max_chars: int | None = MAX_SOURCE_CHARS,
+) -> tuple[list[dict], dict]:
+    """Download COBOL source files and return them with the repository manifest.
+
+    Same as :func:`fetch_repo_sources`, but also returns the output of
+    :func:`list_repo_files` (scanned + excluded files, repository total) plus
+    ``failed_files`` (paths that could not be downloaded), so callers can
+    report exactly which repository files were and were not scanned.
+
+    With ``max_chars=None`` all files are downloaded in parallel; with a limit
+    they are downloaded sequentially until the limit is reached (unchanged).
+    """
+    owner, repo, _url_branch = _parse_github_url(repo_url)
+
+    # 1. Get the file listing (list_repo_files already logs failures)
+    file_info = list_repo_files(repo_url, branch=branch)
+    files = file_info["files"]
+    file_info["failed_files"] = []
+    if not files:
+        logger.info("No COBOL files found in %s/%s", owner, repo)
+        return [], file_info
+
+    logger.info("Downloading %d source files from %s/%s@%s", len(files), owner, repo, branch)
+
+    # 2. Download each file via raw.githubusercontent.com
+    #    This avoids the GitHub API rate limit entirely (no auth needed,
+    #    no per-file API call).  Auth header is still sent for private repos.
+    raw_headers = {}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        raw_headers["Authorization"] = f"token {token}"
+
+    sources: list[dict] = []
+    failed_files: list[str] = []
+    total_chars = 0
+
+    def _record(f: dict, raw: str | None) -> None:
+        nonlocal total_chars
+        if raw is None:
+            failed_files.append(f["path"])
+            return
+        total_chars += len(raw)
+        sources.append({
+            "path": f["path"],
+            "name": f["name"],
+            "ext": f["ext"],
+            "type": f["type"],
+            "content": raw,
+        })
+
+    if max_chars is None:
+        # No size limit: download in parallel, keeping repository order.
+        with ThreadPoolExecutor(max_workers=_DOWNLOAD_WORKERS) as pool:
+            contents = list(pool.map(
+                lambda f: _download_file(owner, repo, branch, f, raw_headers), files
+            ))
+        for f, raw in zip(files, contents):
+            _record(f, raw)
+    else:
+        for f in files:
+            if total_chars >= max_chars:
+                logger.info(
+                    "Reached %d-char source limit after %d/%d files",
+                    max_chars, len(sources), len(files),
+                )
+                break
+            _record(f, _download_file(owner, repo, branch, f, raw_headers))
+
+    # Summary log
+    if failed_files:
+        gh_logger.warning(
+            "Fetch summary | repo=%s/%s | fetched=%d | failed=%d | failed_files=%s",
+            owner, repo, len(sources), len(failed_files), ", ".join(failed_files),
+        )
+    else:
+        logger.info(
+            "Fetched %d/%d files from %s/%s (%d chars total)",
+            len(sources), len(files), owner, repo, total_chars,
+        )
+
+    file_info["failed_files"] = failed_files
+    return sources, file_info
 
 
 def fetch_repo_sources(
@@ -339,103 +522,8 @@ def fetch_repo_sources(
             path  – relative path inside the repo
             name  – uppercased stem (e.g. "ACCT0010")
             ext   – file extension (e.g. ".cbl")
-            type  – node type ("program", "copybook", "job", "screen")
+            type  – node type ("program", "copybook", "job", "screen", ...)
             content – the raw source text of the file
     """
-    owner, repo, _url_branch = _parse_github_url(repo_url)
-    headers = _github_headers()
-
-    # 1. Get the file listing
-    try:
-        file_info = list_repo_files(repo_url, branch=branch)
-    except Exception:
-        # list_repo_files already logs the details via gh_logger
-        raise
-    files = file_info["files"]
-    if not files:
-        logger.info("No COBOL files found in %s/%s", owner, repo)
-        return []
-
-    logger.info("Downloading %d source files from %s/%s@%s", len(files), owner, repo, branch)
-
-    # 2. Download each file via raw.githubusercontent.com
-    #    This avoids the GitHub API rate limit entirely (no auth needed,
-    #    no per-file API call).  Auth header is still sent for private repos.
-    raw_headers = {}
-    token = os.environ.get("GITHUB_TOKEN")
-    if token:
-        raw_headers["Authorization"] = f"token {token}"
-
-    sources: list[dict] = []
-    failed_files: list[str] = []
-    total_chars = 0
-
-    for f in files:
-        if max_chars is not None and total_chars >= max_chars:
-            logger.info(
-                "Reached %d-char source limit after %d/%d files",
-                max_chars, len(sources), len(files),
-            )
-            break
-
-        # raw.githubusercontent.com serves plain text, no base64 decoding needed
-        encoded_path = quote(f["path"], safe="/")
-        raw_url = (
-            f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{encoded_path}"
-        )
-        try:
-            resp = requests.get(raw_url, headers=raw_headers, timeout=15)
-            resp.raise_for_status()
-            raw = resp.text
-        except requests.HTTPError as e:
-            status = e.response.status_code if e.response is not None else "N/A"
-            gh_logger.error(
-                "File download failed | repo=%s/%s | file=%s | status=%s | error=%s",
-                owner, repo, f["path"], status, e,
-            )
-            failed_files.append(f["path"])
-            continue
-        except requests.Timeout:
-            gh_logger.error(
-                "File download timed out | repo=%s/%s | file=%s | timeout=15s",
-                owner, repo, f["path"],
-            )
-            failed_files.append(f["path"])
-            continue
-        except requests.ConnectionError as e:
-            gh_logger.error(
-                "Connection lost during download | repo=%s/%s | file=%s | error=%s",
-                owner, repo, f["path"], e,
-            )
-            failed_files.append(f["path"])
-            continue
-        except Exception as e:
-            gh_logger.error(
-                "Unexpected error downloading file | repo=%s/%s | file=%s | type=%s | error=%s",
-                owner, repo, f["path"], type(e).__name__, e,
-            )
-            failed_files.append(f["path"])
-            continue
-
-        total_chars += len(raw)
-        sources.append({
-            "path": f["path"],
-            "name": f["name"],
-            "ext": f["ext"],
-            "type": f["type"],
-            "content": raw,
-        })
-
-    # Summary log
-    if failed_files:
-        gh_logger.warning(
-            "Fetch summary | repo=%s/%s | fetched=%d | failed=%d | failed_files=%s",
-            owner, repo, len(sources), len(failed_files), ", ".join(failed_files),
-        )
-    else:
-        logger.info(
-            "All %d files fetched successfully from %s/%s (%d chars total)",
-            len(sources), owner, repo, total_chars,
-        )
-
+    sources, _file_info = fetch_repo_sources_with_manifest(repo_url, branch=branch, max_chars=max_chars)
     return sources
