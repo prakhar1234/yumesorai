@@ -4,6 +4,8 @@ import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { useTestingMode } from './TestingModeContext';
+import { ReviewHistoryPanel, ReviewHistoryTabs, type LeftPanelTab } from './ReviewHistoryPanel';
+import { historyKeyFor, linesOf, useReviewHistorySync, type ReviewHistoryEntry } from './reviewHistory';
 
 // ---------------------------------------------------------------------------
 // Types (shared by ReviewCard and ReviewWorkspace)
@@ -16,6 +18,7 @@ interface ReviewEntry {
   timestamp: Date;
   startLine: number;
   endLine: number;
+  historyId?: string; // set when the card was opened from the History tab
 }
 
 // ---------------------------------------------------------------------------
@@ -89,13 +92,14 @@ function renderSummaryWithRefs(
 // ---------------------------------------------------------------------------
 // Review Card (expandable + downloadable)
 // ---------------------------------------------------------------------------
-function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate }: {
+function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, defaultExpanded = false }: {
   review: ReviewEntry;
   onDismiss?: (id: number) => void;
   onHighlightLines?: (startLine: number, endLine: number) => void;
   onRegenerate?: (review: ReviewEntry) => void;
+  defaultExpanded?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(defaultExpanded);
 
   const handleDownload = useCallback(() => {
     const text = [
@@ -389,6 +393,12 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [activeLineRange, setActiveLineRange] = useState<string | null>(null);
   const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const brdNavSwitchRef = useRef(false);
+
+  // History tab: past reviews kept in this browser (see reviewHistory.ts)
+  const [leftTab, setLeftTab] = useState<LeftPanelTab>('files');
+  const [expandedReviewId, setExpandedReviewId] = useState<number | null>(null);
+  const historyKey = historyKeyFor(repoUrl, branch);
+  const historyIdOf = useReviewHistorySync(historyKey, reviews, fileContents);
 
   const toggleFolder = useCallback((name: string) => {
     setExpandedFolders(prev => {
@@ -772,6 +782,32 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setBrdModalOpen(true);
   }, []);
 
+  // Open a past review from the History tab: show it expanded in the side
+  // panel, switch to its file and highlight its lines.
+  const handleOpenHistoryEntry = useCallback((h: ReviewHistoryEntry) => {
+    const id = nextId.current++;
+    const content = fileContents[h.filePath];
+    const snippet = h.snippet
+      ?? (content !== undefined ? linesOf(content, h.startLine, h.endLine) : '(code not stored)');
+    setReviews(prev => [
+      { id, historyId: h.id, snippet, filePath: h.filePath, summary: h.summary,
+        timestamp: new Date(h.createdAt), startLine: h.startLine, endLine: h.endLine },
+      ...prev.filter(r => historyIdOf(r) !== h.id),
+    ]);
+    setExpandedReviewId(id);
+    setRightPanelMode('reviews');
+    if (content === undefined) return;
+    if (h.filePath !== selectedFile) {
+      brdNavSwitchRef.current = true; // keep the highlight through the file switch
+      setSelectedFile(h.filePath);
+    }
+    setHighlightedLines({ start: h.startLine, end: h.endLine });
+    setActiveLineRange(null);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      lineRefs.current.get(h.startLine)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }));
+  }, [fileContents, selectedFile, historyIdOf]);
+
   // Handle "Fetch & Regenerate" — re-triggers BRD generation which will miss cache
   const handleFetchAndRegenerate = useCallback(() => {
     setBrdUpdateAvailable(false);
@@ -943,7 +979,12 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto py-2">
+        <ReviewHistoryTabs historyKey={historyKey} tab={leftTab} onTabChange={setLeftTab} />
+        {leftTab === 'history' && (
+          <ReviewHistoryPanel historyKey={historyKey} fileContents={fileContents} onOpen={handleOpenHistoryEntry} />
+        )}
+
+        <div className={`flex-1 overflow-y-auto py-2${leftTab === 'files' ? '' : ' hidden'}`}>
           {fileTree.map(folder => (
             <div key={folder.name}>
               <button
@@ -1565,6 +1606,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               <ReviewCard
                 key={review.id}
                 review={review}
+                defaultExpanded={review.id === expandedReviewId}
                 onRegenerate={handleRegenerate}
                 onHighlightLines={(start, end) => {
                   if (review.filePath !== selectedFile) {
