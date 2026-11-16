@@ -2,9 +2,9 @@
 
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { BrdModal, BrdData } from './BrdModal';
+import { SelectionCard, DragLoupe, type SelectionPopup } from './SelectionMagnifier';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { useTestingMode } from './TestingModeContext';
-import { SelectionCard, DragLoupe, type SelectionPopup } from './SelectionMagnifier';
 
 // ---------------------------------------------------------------------------
 // Types (shared by ReviewCard and ReviewWorkspace)
