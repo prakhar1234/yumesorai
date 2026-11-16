@@ -1,7 +1,6 @@
 'use client';
 
 import { useState, useCallback, useRef } from 'react';
-import { useRouter } from 'next/navigation';
 import { TopBar } from './TopBar';
 import { FluxConnectView } from './FluxConnectView';
 import { ReviewWorkspace } from './ReviewWorkspace';
@@ -22,18 +21,11 @@ interface SourcesResult {
 }
 
 export function BusinessReviewClient() {
-  const router = useRouter();
   const [view, setView] = useState<'connect' | 'workspace'>('connect');
   const [repoUrl, setRepoUrl] = useState('');
   const [branch, setBranch] = useState('');
   const sourcesRef = useRef<SourcesResult | null>(null);
 
-  const handleProductChange = useCallback((product: string) => {
-    if (product === 'demystifier') router.push('/demystifier');
-    else if (product === 'codeflux') router.push('/demystifier/codeflux');
-    else if (product === 'transformer') router.push('/demystifier/transformer');
-    else if (product === 'rad') router.push('/demystifier/rad');
-  }, [router]);
 
   const handleConnect = useCallback((url: string, branchName: string, result: SourcesResult) => {
     setRepoUrl(url);
@@ -52,7 +44,6 @@ export function BusinessReviewClient() {
     <div className="flex flex-col h-screen bg-[#0a0e14]">
       <TopBar
         activeProduct="business-review"
-        onProductChange={handleProductChange}
       />
       {view === 'connect' ? (
         <FluxConnectView onConnect={handleConnect} />
