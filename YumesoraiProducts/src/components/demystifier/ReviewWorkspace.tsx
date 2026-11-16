@@ -3,8 +3,8 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
-import { useTestingMode } from './TestingModeContext';
 import { readSSE } from './sse';
+import { useTestingMode } from './TestingModeContext';
 
 // ---------------------------------------------------------------------------
 // Types (shared by ReviewCard and ReviewWorkspace)
