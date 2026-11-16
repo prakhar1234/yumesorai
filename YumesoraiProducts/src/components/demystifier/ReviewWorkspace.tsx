@@ -87,6 +87,47 @@ function renderSummaryWithRefs(
 }
 
 // ---------------------------------------------------------------------------
+// Map a DOM selection to code-viewer line numbers (rows carry data-line).
+// An end point at the very start of a row (triple-click, or a drag that stops
+// at the next line's gutter) selects nothing on that row, so it is excluded;
+// likewise a start point at the very end of a non-empty row.
+// ---------------------------------------------------------------------------
+function selectionLineRange(range: Range): { start: number; end: number } | null {
+  const rowAt = (container: Node, offset: number, side: 'start' | 'end'): HTMLElement | null => {
+    let node: Node | null = container;
+    // A boundary between rows (e.g. inside <code>) points at a child row, not into one.
+    if (node instanceof Element && !node.closest('[data-line]')) {
+      node = node.childNodes[side === 'start' ? offset : offset - 1] ?? null;
+    }
+    const el = node instanceof Element ? node : node?.parentElement ?? null;
+    return el?.closest<HTMLElement>('[data-line]') ?? null;
+  };
+
+  const startRow = rowAt(range.startContainer, range.startOffset, 'start');
+  const endRow = rowAt(range.endContainer, range.endOffset, 'end');
+  if (!startRow || !endRow) return null;
+  let start = Number(startRow.dataset.line);
+  let end = Number(endRow.dataset.line);
+  if (!start || !end) return null;
+
+  // The first child of each row is the line-number gutter.
+  const gutterLen = (row: HTMLElement) => row.firstElementChild?.textContent?.length ?? 0;
+  const probe = document.createRange();
+  if (end > start && endRow.contains(range.endContainer)) {
+    probe.setStart(endRow, 0);
+    probe.setEnd(range.endContainer, range.endOffset);
+    if (probe.toString().length <= gutterLen(endRow)) end -= 1;
+  }
+  if (end > start && startRow.contains(range.startContainer)) {
+    probe.setStart(range.startContainer, range.startOffset);
+    probe.setEnd(startRow, startRow.childNodes.length);
+    const codeLen = (startRow.textContent?.length ?? 0) - gutterLen(startRow);
+    if (probe.toString() === '' && codeLen > 0) start += 1;
+  }
+  return { start, end };
+}
+
+// ---------------------------------------------------------------------------
 // Review Card (expandable + downloadable)
 // ---------------------------------------------------------------------------
 function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate }: {
@@ -417,28 +458,18 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       return;
     }
 
-    setSelectedText(text);
-
-    // Extract actual line numbers from the DOM using data-line attributes
+    // Line numbers come from the rows' data-line attributes. Without a known
+    // range there is nothing reliable to send, so no Review button is shown.
     const range = selection.getRangeAt(0);
-    const findLineNum = (node: Node | null): number | null => {
-      let el = node instanceof HTMLElement ? node : node?.parentElement;
-      while (el) {
-        const attr = el.getAttribute('data-line');
-        if (attr) return parseInt(attr, 10);
-        el = el.parentElement;
-      }
-      return null;
-    };
-    const anchorLine = findLineNum(selection.anchorNode);
-    const focusLine = findLineNum(selection.focusNode);
-    if (anchorLine && focusLine) {
-      const start = Math.min(anchorLine, focusLine);
-      const end = Math.max(anchorLine, focusLine);
-      setSelectedLineRange({ start, end });
-    } else {
+    const lineRange = selectionLineRange(range);
+    if (!lineRange) {
+      setSelectedText('');
       setSelectedLineRange(null);
+      setReviewButtonPos(null);
+      return;
     }
+    setSelectedText(text);
+    setSelectedLineRange(lineRange);
 
     // Position the floating button near the end of the selection.
     const rect = range.getBoundingClientRect();
@@ -525,8 +556,24 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     return () => clearTimeout(timerId);
   }, [brdFilePath, selectedFile]);
 
+  // Jump to a line range in any file (review cards and their line chips).
+  // Switching files normally clears the highlight (effect below), so flag the
+  // switch the same way BRD chips do.
+  const navigateToLines = useCallback((filePath: string, start: number, end: number) => {
+    if (filePath && filePath !== selectedFile) {
+      brdNavSwitchRef.current = true;
+      setSelectedFile(filePath);
+    }
+    setHighlightedLines({ start, end });
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        lineRefs.current.get(start)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    });
+  }, [selectedFile]);
+
   // Clear highlights and exit edit mode when selected file changes
-  // (skip clear if the switch was triggered by a BRD line-reference click)
+  // (skip clear if the switch was triggered by a line-reference click)
   useEffect(() => {
     if (brdNavSwitchRef.current) {
       brdNavSwitchRef.current = false;
@@ -546,17 +593,23 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   }, []);
 
   const handleReview = useCallback(async () => {
-    if (!selectedText) return;
+    if (!selectedText || !selectedLineRange) return;
+
+    // Build the snippet from the file, not from the DOM selection text: the
+    // browser drops blank lines and the first line's indentation from the
+    // selection, which shifts every line number the server assigns after them.
+    const fileLines = (fileContents[selectedFile] || '').split('\n');
+    const startLine = selectedLineRange.start;
+    const endLine = Math.min(selectedLineRange.end, fileLines.length);
+    const snippet = fileLines
+      .slice(startLine - 1, endLine)
+      .map(l => l.replace(/\r$/, ''))
+      .join('\n');
+    if (!snippet.trim()) return;
 
     setLoading(true);
     setError(null);
     setReviewButtonPos(null);
-
-    const snippet = selectedText;
-
-    // Use the DOM-derived line range (accurate), fall back to counting snippet lines
-    const startLine = selectedLineRange?.start ?? 1;
-    const endLine = selectedLineRange?.end ?? (startLine + snippet.split('\n').length - 1);
 
     // Highlight the selected lines immediately
     setHighlightedLines({ start: startLine, end: endLine });
@@ -603,7 +656,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     } finally {
       setLoading(false);
     }
-  }, [selectedText, selectedFile, repoUrl, selectedLineRange]);
+  }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents, testingMode]);
 
   const handleRegenerate = useCallback(async (oldReview: ReviewEntry) => {
     setLoading(true);
@@ -644,7 +697,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     } finally {
       setLoading(false);
     }
-  }, [repoUrl]);
+  }, [repoUrl, testingMode]);
 
   const handleGenerateBrd = useCallback(async (filePath: string) => {
     // Toggle off if already open for the same file
@@ -758,7 +811,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     } finally {
       setBrdLoading(false);
     }
-  }, [repoUrl, commitSha, branch, rightPanelMode, brdFilePath, fileContents]);
+  }, [repoUrl, commitSha, branch, rightPanelMode, brdFilePath, fileContents, testingMode]);
 
   // Close BRD panel and return to reviews
   const handleCloseBrdPanel = useCallback(() => {
@@ -1301,13 +1354,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 <div className="px-3 pb-2.5">
                   <span className="text-[8px] text-[#45c4b0] uppercase tracking-wider block mb-1">Business Logic</span>
                   <div className="text-[10px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap max-h-24 overflow-y-auto">
-                    {renderSummaryWithRefs(review.summary, (start, end) => {
-                      setHighlightedLines({ start, end });
-                      requestAnimationFrame(() => {
-                        const el = lineRefs.current.get(start);
-                        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                      });
-                    })}
+                    {renderSummaryWithRefs(review.summary, (start, end) =>
+                      navigateToLines(review.filePath, start, end)
+                    )}
                   </div>
                 </div>
               </div>
@@ -1566,16 +1615,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 key={review.id}
                 review={review}
                 onRegenerate={handleRegenerate}
-                onHighlightLines={(start, end) => {
-                  if (review.filePath !== selectedFile) {
-                    setSelectedFile(review.filePath);
-                  }
-                  setHighlightedLines({ start, end });
-                  requestAnimationFrame(() => {
-                    const el = lineRefs.current.get(start);
-                    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  });
-                }}
+                onHighlightLines={(start, end) => navigateToLines(review.filePath, start, end)}
               />
             ))}
 
