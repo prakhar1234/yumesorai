@@ -4,6 +4,7 @@ import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { useTestingMode } from './TestingModeContext';
+import { SelectionCard, DragLoupe, type SelectionPopup } from './SelectionMagnifier';
 
 // ---------------------------------------------------------------------------
 // Types (shared by ReviewCard and ReviewWorkspace)
@@ -286,14 +287,14 @@ function buildFileTree(sources: SourceFile[]): FolderEntry[] {
 // ---------------------------------------------------------------------------
 // Syntax highlighting
 // ---------------------------------------------------------------------------
-function highlightCobolLine(line: string): JSX.Element {
+function cobolLineColor(line: string): string {
   const trimmed = line.trimStart();
 
   if (line.length >= 7 && line[6] === '*') {
-    return <span style={{ color: '#57634f' }}>{line}</span>;
+    return '#57634f';
   }
   if (trimmed.startsWith('//')) {
-    return <span style={{ color: '#c9a56a' }}>{line}</span>;
+    return '#c9a56a';
   }
   if (trimmed.includes('EXEC SQL') || trimmed.includes('END-EXEC') ||
       trimmed.includes('INSERT INTO') || trimmed.includes('UPDATE ') ||
@@ -301,22 +302,22 @@ function highlightCobolLine(line: string): JSX.Element {
       trimmed.includes('VALUES') || trimmed.includes('WHERE ') ||
       trimmed.includes('SET ') || trimmed.includes('INTO :') ||
       trimmed.includes('FROM ')) {
-    return <span style={{ color: '#58b0ff' }}>{line}</span>;
+    return '#58b0ff';
   }
   if (trimmed.includes('ANBX') || trimmed.includes("CALL 'ANBX")) {
-    return <span style={{ color: '#d29922' }}>{line}</span>;
+    return '#d29922';
   }
   if (trimmed.includes('DIVISION') || trimmed.includes('SECTION') ||
       trimmed.startsWith('COPY ') || trimmed.includes('PROGRAM-ID') ||
       trimmed.includes('EXEC CICS')) {
-    return <span style={{ color: '#7de0cf' }}>{line}</span>;
+    return '#7de0cf';
   }
-  return <span style={{ color: '#9fb0c6' }}>{line}</span>;
+  return '#9fb0c6';
 }
 
-// Size of the floating Review button, used to keep it inside the visible editor.
-const FLOAT_BTN_W = 96;
-const FLOAT_BTN_H = 28;
+function highlightCobolLine(line: string): JSX.Element {
+  return <span style={{ color: cobolLineColor(line) }}>{line}</span>;
+}
 
 interface ReviewWorkspaceProps {
   repoUrl: string;
@@ -355,11 +356,13 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   // Latest selection, readable from async handlers (e.g. when a review finishes)
   const selectedLineRangeRef = useRef<{ start: number; end: number } | null>(null);
   useEffect(() => { selectedLineRangeRef.current = selectedLineRange; }, [selectedLineRange]);
-  const [reviewButtonPos, setReviewButtonPos] = useState<{ top: number; left: number } | null>(null);
+  // Where the current selection is (drives the magnified selection card)
+  const [reviewButtonPos, setReviewButtonPos] = useState<SelectionPopup | null>(null);
   const [reviews, setReviews] = useState<ReviewEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const codeRef = useRef<HTMLPreElement>(null);
+  const editorScrollRef = useRef<HTMLDivElement>(null);
   const nextId = useRef(1);
 
   // BRD state
@@ -459,30 +462,35 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     const startLine = Number(lines[0].dataset.line);
     const endLine = Number(lines[lines.length - 1].dataset.line);
 
-    // Place the floating button where the mouse was released: at the end of a
-    // downward selection, at the start of an upward one.
+    // Where the mouse was released: end of a downward selection, start of an
+    // upward one. The magnified card is placed next to it.
     const backward =
       selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
-    const edgeLine = backward ? lines[0] : lines[lines.length - 1];
-    const rects = codeRangeIn(edgeLine)?.getClientRects();
-    const rect = rects && rects.length > 0
-      ? (backward ? rects[0] : rects[rects.length - 1])
-      : edgeLine.getBoundingClientRect();
+    const firstRange = codeRangeIn(lines[0]);
+    const lastRange = codeRangeIn(lines[lines.length - 1]);
+    const edgeRange = backward ? firstRange : lastRange;
+    const edgeRects = edgeRange?.getClientRects();
     const box = container.getBoundingClientRect();
-    let left = (backward ? rect.left : rect.right) - box.left + container.scrollLeft + 6;
-    let top = rect.bottom - box.top + container.scrollTop + 4;
-    // Keep the button fully inside the visible editor area (never clipped,
-    // never widening the content into a horizontal scrollbar).
-    const minLeft = container.scrollLeft + 8;
-    const maxLeft = Math.max(minLeft, container.scrollLeft + container.clientWidth - FLOAT_BTN_W - 8);
-    const minTop = container.scrollTop + 4;
-    const maxTop = Math.max(minTop, container.scrollTop + container.clientHeight - FLOAT_BTN_H - 4);
-    left = Math.min(Math.max(left, minLeft), maxLeft);
-    top = Math.min(Math.max(top, minTop), maxTop);
+    const edgeRect = edgeRects && edgeRects.length > 0
+      ? (backward ? edgeRects[0] : edgeRects[edgeRects.length - 1])
+      : (backward ? lines[0] : lines[lines.length - 1]).getBoundingClientRect();
+    const x = (backward ? edgeRect.left : edgeRect.right) - box.left + container.scrollLeft;
+    const selTop = lines[0].getBoundingClientRect().top - box.top + container.scrollTop;
+    const selBottom = lines[lines.length - 1].getBoundingClientRect().bottom - box.top + container.scrollTop;
+
+    // Selected columns on the first and last line (to highlight exactly what is selected)
+    const colOf = (lineEl: Element, node: Node, offset: number) => {
+      const r = document.createRange();
+      r.selectNodeContents(lineEl.lastElementChild as Node);
+      r.setEnd(node, offset);
+      return r.toString().length;
+    };
+    const startCol = firstRange ? colOf(lines[0], firstRange.startContainer, firstRange.startOffset) : 0;
+    const endCol = lastRange ? colOf(lines[lines.length - 1], lastRange.endContainer, lastRange.endOffset) : 0;
 
     setSelectedText(text);
     setSelectedLineRange({ start: startLine, end: endLine });
-    setReviewButtonPos({ top, left });
+    setReviewButtonPos({ selTop, selBottom, x, startCol, endCol });
   }, [clearSelectionState]);
 
   // Re-read the selection whenever a mouse button or a selection key is
@@ -499,11 +507,17 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         requestAnimationFrame(readSelection);
       }
     };
+    // Starting a new selection in the code hides the previous magnified card.
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 0 && codeRef.current?.contains(e.target as Node)) setReviewButtonPos(null);
+    };
     document.addEventListener('mouseup', onMouseUp);
     document.addEventListener('keyup', onKeyUp);
+    document.addEventListener('mousedown', onMouseDown);
     return () => {
       document.removeEventListener('mouseup', onMouseUp);
       document.removeEventListener('keyup', onKeyUp);
+      document.removeEventListener('mousedown', onMouseDown);
     };
   }, [readSelection]);
 
@@ -1233,7 +1247,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           </div>
         )}
 
-        <div className="flex-1 overflow-auto bg-[#0a0e14] relative">
+        <div ref={editorScrollRef} className="flex-1 overflow-auto bg-[#0a0e14] relative">
           {editMode ? (
             <textarea
               value={editedContent[selectedFile] ?? content}
@@ -1295,31 +1309,21 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 </code>
               </pre>
 
-              {/* Floating Review button */}
-              {reviewButtonPos && (
-                <button
-                  data-review-button
-                  data-review-action
-                  disabled={loading}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => { if (!loading) handleReview(); }}
-                  className={`absolute z-30 flex items-center justify-center whitespace-nowrap font-semibold text-[11px] rounded-md shadow-lg transition-colors ${
-                    loading
-                      ? 'bg-[#1e2736] text-[#7a869a] cursor-not-allowed'
-                      : 'bg-[#45c4b0] hover:bg-[#3aad9c] text-[#0a0e14]'
-                  }`}
-                  style={{
-                    top: reviewButtonPos.top,
-                    left: reviewButtonPos.left,
-                    width: FLOAT_BTN_W,
-                    height: FLOAT_BTN_H,
-                    fontFamily: "'IBM Plex Mono', monospace",
-                  }}
-                  title={loading ? 'A review is in progress' : 'Get a business logic summary of the selected lines'}
-                >
-                  {loading ? 'Analyzing…' : 'Review'}
-                </button>
+              {/* Magnified view of the selection, with the Review action */}
+              {reviewButtonPos && selectedLineRange && (
+                <SelectionCard
+                  containerRef={editorScrollRef}
+                  lines={(fileContents[selectedFile] ?? '').split('\n').slice(selectedLineRange.start - 1, selectedLineRange.end)}
+                  startLine={selectedLineRange.start}
+                  popup={reviewButtonPos}
+                  loading={loading}
+                  onReview={() => handleReview()}
+                  onClose={() => { window.getSelection()?.removeAllRanges(); clearSelectionState(); }}
+                  colorFor={cobolLineColor}
+                />
               )}
+              {/* Magnifier that follows the mouse while a selection is being dragged */}
+              <DragLoupe preRef={codeRef} colorFor={cobolLineColor} />
             </>
           )}
         </div>
