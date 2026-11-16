@@ -2,11 +2,13 @@
 
 import json
 import logging
-import re
+import queue
+import threading
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from config import Config
+from services.brd_generation import SECTION_KEYS, build_system_blocks, generate_sections, order_sections
 from services.brd_cache import get_cached_brd, save_brd_cache, check_brd_freshness, delete_cached_brd
 from services.code_edits_cache import save_code_edits
 from services.github_files import _parse_github_url
@@ -90,6 +92,107 @@ def _extract_program_id(file_path: str) -> tuple[str, str]:
     return program_name, program_id
 
 
+class _BrdRequest:
+    """A parsed BRD request (shared by the JSON and the streaming routes)."""
+
+    def __init__(self, data: dict):
+        self.program_content = data.get("program_content", "")
+        self.file_path = data.get("file_path", "unknown")
+        self.repo_url = data.get("repo_url", "")
+        self.commit_sha = data.get("commit_sha", "")
+        self.branch = data.get("branch", "")
+        self.program_name, self.program_id = _extract_program_id(self.file_path)
+        self.owner, self.repo = None, None
+        if self.repo_url and self.commit_sha and self.branch:
+            try:
+                self.owner, self.repo, _ = _parse_github_url(self.repo_url)
+            except ValueError:
+                logger.warning("Could not parse repo_url for cache: %s", self.repo_url)
+
+    @property
+    def cacheable(self) -> bool:
+        return bool(self.owner and self.repo and self.commit_sha and self.branch)
+
+
+def _parse_brd_request():
+    """Return (_BrdRequest, None) or (None, error_response)."""
+    data = request.get_json(silent=True)
+    if data is None:
+        return None, (jsonify({"error": "Request body must be valid JSON"}), 400)
+    # Keep the content exactly as shown in the code viewer: stripping leading
+    # blank lines would shift every line number by that many lines.
+    content = data.get("program_content", "")
+    if not isinstance(content, str) or not content.strip():
+        return None, (jsonify({"error": "program_content is required"}), 400)
+    return _BrdRequest(data), None
+
+
+def _cached_brd_response(req: _BrdRequest) -> dict | None:
+    """The cached BRD for this program/commit, re-anchored, or None."""
+    if not req.cacheable:
+        return None
+    cached = get_cached_brd(req.owner, req.repo, req.branch, req.program_id)
+    if not cached or cached.get("commit_sha") != req.commit_sha:
+        return None
+    logger.info(
+        "Serving cached BRD for %s/%s@%s program=%s (sha=%s)",
+        req.owner, req.repo, req.branch, req.program_id, req.commit_sha[:8],
+    )
+    # Re-anchor on every serve so BRDs cached before line verification
+    # existed are corrected too (cheap and deterministic, no LLM call).
+    return {
+        "brd": _verify_line_references(cached["brd"], req.program_content),
+        "cached": True,
+        "generated_at": cached.get("generated_at", ""),
+    }
+
+
+def _section_events(req: _BrdRequest, provider):
+    """Yield ("section", key, value) or ("section_error", key, message) as sections finish."""
+    if hasattr(provider, "client") and hasattr(provider, "model"):
+        # Anthropic provider: one call per section, run in parallel over a cached program prefix.
+        blocks = build_system_blocks(number_lines(req.program_content), req.file_path, req.repo_url)
+        for key, value, error, _stats in generate_sections(provider.client, provider.model, blocks):
+            if error:
+                yield "section_error", key, error
+            else:
+                fixed = _verify_line_references({"sections": {key: value}}, req.program_content)
+                yield "section", key, fixed["sections"][key]
+        return
+
+    # Other providers: one call for the whole BRD (previous behaviour).
+    user_prompt = f"File: {req.file_path}\n\n```cobol\n{number_lines(req.program_content)}\n```"
+    if req.repo_url:
+        user_prompt = f"Repository: {req.repo_url}\n{user_prompt}"
+    result = provider.analyze(SYSTEM_PROMPT, user_prompt)
+    sections = result if isinstance(result, dict) else json.loads(str(result))
+    for key, value in order_sections(sections).items():
+        fixed = _verify_line_references({"sections": {key: value}}, req.program_content)
+        yield "section", key, fixed["sections"][key]
+
+
+def _finish_brd(req: _BrdRequest, sections: dict, failed: dict) -> dict:
+    """Assemble the BRD, verify line references, and cache it if every section succeeded."""
+    brd_data = _verify_line_references({
+        "program_id": req.program_id,
+        "program_name": req.program_name,
+        "sections": order_sections(sections),
+    }, req.program_content)
+
+    generated_at = ""
+    if req.cacheable and not failed:
+        save_brd_cache(req.owner, req.repo, req.branch, req.program_id, req.commit_sha, req.file_path, brd_data)
+        fresh = get_cached_brd(req.owner, req.repo, req.branch, req.program_id)
+        if fresh:
+            generated_at = fresh.get("generated_at", "")
+
+    return {"brd": brd_data, "cached": False, "generated_at": generated_at, "failed_sections": failed}
+
+
+def _failure_message(failed: dict) -> str:
+    return "BRD generation failed: " + "; ".join(f"{k}: {v}" for k, v in failed.items())
+
+
 @program_brd_bp.route("/api/program-brd", methods=["POST"])
 def program_brd():
     """Generate a full BRD for an entire COBOL program.
@@ -102,112 +205,121 @@ def program_brd():
         branch (str, optional): Branch name for cache key.
 
     Returns:
-        JSON with a "brd" object, "cached" boolean, and "generated_at" timestamp.
+        JSON with a "brd" object, "cached" boolean, "generated_at" timestamp and
+        "failed_sections" (section -> error) when some sections could not be generated.
     """
-    data = request.get_json(silent=True)
-    if data is None:
-        return jsonify({"error": "Request body must be valid JSON"}), 400
+    req, error = _parse_brd_request()
+    if error:
+        return error
 
-    # Keep the content exactly as shown in the code viewer: stripping leading
-    # blank lines would shift every line number by that many lines.
-    program_content = data.get("program_content", "")
-    if not isinstance(program_content, str) or not program_content.strip():
-        return jsonify({"error": "program_content is required"}), 400
-
-    file_path = data.get("file_path", "unknown")
-    repo_url = data.get("repo_url", "")
-    commit_sha = data.get("commit_sha", "")
-    branch = data.get("branch", "")
-
-    program_name, program_id = _extract_program_id(file_path)
-
-    # --- Cache lookup ---
-    # Only attempt cache if we have enough info to key on
-    owner, repo = None, None
-    if repo_url and commit_sha and branch:
-        try:
-            owner, repo, _ = _parse_github_url(repo_url)
-        except ValueError:
-            logger.warning("Could not parse repo_url for cache: %s", repo_url)
-
-    if owner and repo and commit_sha and branch:
-        cached = get_cached_brd(owner, repo, branch, program_id)
-        if cached and cached.get("commit_sha") == commit_sha:
-            logger.info(
-                "Serving cached BRD for %s/%s@%s program=%s (sha=%s)",
-                owner, repo, branch, program_id, commit_sha[:8],
-            )
-            # Re-anchor on every serve so BRDs cached before line verification
-            # existed are corrected too (cheap and deterministic, no LLM call).
-            return jsonify({
-                "brd": _verify_line_references(cached["brd"], program_content),
-                "cached": True,
-                "generated_at": cached.get("generated_at", ""),
-            })
-
-    # --- Generate via LLM ---
-    # Number every line exactly like the code viewer so the model can cite
-    # real line numbers instead of counting (it drifts by hundreds of lines).
-    user_prompt = f"File: {file_path}\n\n```cobol\n{number_lines(program_content)}\n```"
-    if repo_url:
-        user_prompt = f"Repository: {repo_url}\n{user_prompt}"
+    cached = _cached_brd_response(req)
+    if cached:
+        return jsonify(cached)
 
     try:
         provider = get_provider(Config, model_override=get_model_from_request())
-
-        if hasattr(provider, "client") and hasattr(provider, "model"):
-            # Anthropic provider
-            collected = []
-            with provider.client.messages.stream(
-                model=provider.model,
-                max_tokens=65536,
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": user_prompt}],
-            ) as stream:
-                for text in stream.text_stream:
-                    collected.append(text)
-            raw = "".join(collected).strip()
-        else:
-            # Fallback: use analyze and extract text
-            result = provider.analyze(SYSTEM_PROMPT, user_prompt)
-            raw = str(result)
-
-        # Strip markdown fences if the LLM wrapped the JSON
-        cleaned = re.sub(r"^```(?:json)?\s*", "", raw)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-
-        sections = json.loads(cleaned)
-
-        brd_data = _verify_line_references({
-            "program_id": program_id,
-            "program_name": program_name,
-            "sections": sections,
-        }, program_content)
-
-        # --- Save to cache ---
-        generated_at = ""
-        if owner and repo and commit_sha and branch:
-            save_brd_cache(
-                owner, repo, branch, program_id, commit_sha, file_path, brd_data
-            )
-            # Read back the generated_at from what we just saved
-            fresh = get_cached_brd(owner, repo, branch, program_id)
-            if fresh:
-                generated_at = fresh.get("generated_at", "")
-
-        return jsonify({
-            "brd": brd_data,
-            "cached": False,
-            "generated_at": generated_at,
-        })
-
-    except json.JSONDecodeError as e:
-        logger.error("BRD JSON parse error: %s\nRaw: %s", e, raw[:500] if 'raw' in dir() else 'N/A')
-        return jsonify({"error": f"Failed to parse BRD response as JSON: {str(e)}"}), 502
-
+        sections, failed = {}, {}
+        for kind, key, payload in _section_events(req, provider):
+            if kind == "section":
+                sections[key] = payload
+            else:
+                failed[key] = payload
+        if not sections:
+            return jsonify({"error": _failure_message(failed)}), 502
+        return jsonify(_finish_brd(req, sections, failed))
     except Exception as e:
         logger.error("Program BRD error: %s", e, exc_info=True)
         return jsonify({"error": f"BRD generation failed: {str(e)}"}), 500
+
+
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+_KEEPALIVE_S = 15
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@program_brd_bp.route("/api/program-brd/stream", methods=["POST"])
+def program_brd_stream():
+    """Same as /api/program-brd, but streams Server-Sent Events.
+
+    Events: "section" {key, value, completed, total} as each section finishes,
+    "section_error" {key, error, completed, total}, then "done" with the same
+    payload as /api/program-brd, or "error" {error}. A cached BRD is a single "done".
+    """
+    req, error = _parse_brd_request()
+    if error:
+        return error
+
+    cached = _cached_brd_response(req)
+    if cached:
+        return Response(_sse("done", cached), mimetype="text/event-stream", headers=_SSE_HEADERS)
+
+    try:
+        # Resolve the provider (it reads the request) before streaming starts.
+        provider = get_provider(Config, model_override=get_model_from_request())
+    except Exception as e:
+        logger.error("Program BRD error: %s", e, exc_info=True)
+        return jsonify({"error": f"BRD generation failed: {str(e)}"}), 500
+
+    def section_stream():
+        """Run generation in a background thread so keep-alives can be sent while waiting."""
+        q: queue.Queue = queue.Queue()
+
+        def worker():
+            try:
+                for item in _section_events(req, provider):
+                    q.put(item)
+            except Exception as exc:  # surfaced to the client as an "error" event
+                q.put(("fatal", None, exc))
+            finally:
+                q.put(None)
+
+        threading.Thread(target=worker, daemon=True).start()
+        while True:
+            try:
+                item = q.get(timeout=_KEEPALIVE_S)
+            except queue.Empty:
+                yield ("keepalive", None, None)
+                continue
+            if item is None:
+                return
+            yield item
+
+    def events():
+        sections, failed = {}, {}
+        # Sent at once so response headers go out immediately (the first section
+        # can take a while), then a comment every _KEEPALIVE_S while waiting.
+        yield _sse("start", {"total": len(SECTION_KEYS)})
+        try:
+            for kind, key, payload in section_stream():
+                if kind == "keepalive":
+                    yield ": keep-alive\n\n"
+                    continue
+                if kind == "fatal":
+                    raise payload
+                if kind == "section":
+                    sections[key] = payload
+                    # Line numbers are checked against the source now, so the
+                    # partial view never shows the model's guesses as verified.
+                    shown = _verify_line_references({"sections": {key: payload}},
+                                                    req.program_content)["sections"].get(key, payload)
+                    yield _sse("section", {"key": key, "value": shown,
+                                           "completed": len(sections) + len(failed), "total": len(SECTION_KEYS)})
+                else:
+                    failed[key] = payload
+                    yield _sse("section_error", {"key": key, "error": payload,
+                                                 "completed": len(sections) + len(failed), "total": len(SECTION_KEYS)})
+            if not sections:
+                yield _sse("error", {"error": _failure_message(failed)})
+                return
+            yield _sse("done", _finish_brd(req, sections, failed))
+        except Exception as e:
+            logger.error("Program BRD stream error: %s", e, exc_info=True)
+            yield _sse("error", {"error": f"BRD generation failed: {str(e)}"})
+
+    return Response(stream_with_context(events()), mimetype="text/event-stream", headers=_SSE_HEADERS)
 
 
 @program_brd_bp.route("/api/program-brd/check-freshness", methods=["POST"])

@@ -4,6 +4,7 @@ import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { useTestingMode } from './TestingModeContext';
+import { readSSE } from './sse';
 
 // ---------------------------------------------------------------------------
 // Types (shared by ReviewCard and ReviewWorkspace)
@@ -17,6 +18,143 @@ interface ReviewEntry {
   startLine: number;
   endLine: number;
 }
+
+// ---------------------------------------------------------------------------
+// Streaming requests. Output is shown as it is generated; if the analysis
+// service does not have the streaming routes yet (404), the original JSON
+// endpoints are used instead.
+// ---------------------------------------------------------------------------
+function postJson(url: string, body: unknown): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+async function responseError(resp: Response, fallback: string): Promise<Error> {
+  const err = await resp.json().catch(() => ({ error: fallback }));
+  return new Error(err.error || `HTTP ${resp.status}`);
+}
+
+/** Request a business review; `onText` receives the text written so far. Resolves with the final summary. */
+async function fetchReviewSummary(
+  body: Record<string, unknown>,
+  onText: (text: string) => void,
+): Promise<string> {
+  const resp = await postJson('/api/demystifier/business-review/stream', body);
+  if (resp.status === 404) {
+    const legacy = await postJson('/api/demystifier/business-review', body);
+    if (!legacy.ok) throw await responseError(legacy, 'Analysis failed');
+    const data = await legacy.json();
+    return data.summary || '';
+  }
+  if (!resp.ok) throw await responseError(resp, 'Analysis failed');
+
+  const result: { text: string; summary: string | null } = { text: '', summary: null };
+  await readSSE(resp, (event, data) => {
+    if (event === 'delta' && typeof data.text === 'string') {
+      result.text += data.text;
+      onText(result.text);
+    } else if (event === 'done') {
+      result.summary = typeof data.summary === 'string' ? data.summary : result.text;
+    } else if (event === 'error') {
+      throw new Error(typeof data.error === 'string' ? data.error : 'Analysis failed');
+    }
+  });
+  if (result.summary === null) {
+    throw new Error('The connection closed before the review finished. Please try again.');
+  }
+  return result.summary;
+}
+
+/** BRD sections in display order (matches the server). */
+const BRD_SECTION_ORDER = [
+  'purpose', 'business_rules', 'data_inputs_outputs', 'processing_logic',
+  'dependencies', 'error_handling', 'downstream_effects',
+];
+
+function orderBrdSections(sections: Record<string, unknown>): Record<string, unknown> {
+  const ordered: Record<string, unknown> = {};
+  for (const key of BRD_SECTION_ORDER) if (key in sections) ordered[key] = sections[key];
+  for (const key of Object.keys(sections)) if (!(key in ordered)) ordered[key] = sections[key];
+  return ordered;
+}
+
+interface BrdResponse {
+  brd?: BrdData;
+  cached?: boolean;
+  generated_at?: string;
+  failed_sections?: Record<string, string>;
+}
+
+interface BrdProgress {
+  key: string;
+  value?: unknown;
+  error?: string;
+  completed: number;
+  total: number;
+}
+
+/** Request a program BRD; `onProgress` is called as each section finishes (or fails). */
+async function fetchProgramBrd(
+  body: Record<string, unknown>,
+  onProgress: (progress: BrdProgress) => void,
+): Promise<BrdResponse> {
+  const resp = await postJson('/api/demystifier/program-brd/stream', body);
+  if (resp.status === 404) {
+    const legacy = await postJson('/api/demystifier/program-brd', body);
+    if (!legacy.ok) throw await responseError(legacy, 'BRD generation failed');
+    return legacy.json();
+  }
+  if (!resp.ok) throw await responseError(resp, 'BRD generation failed');
+
+  const result: { done: BrdResponse | null } = { done: null };
+  await readSSE(resp, (event, data) => {
+    if (event === 'section' || event === 'section_error') {
+      onProgress({
+        key: String(data.key),
+        value: event === 'section' ? data.value : undefined,
+        error: event === 'section_error' ? String(data.error ?? 'failed') : undefined,
+        completed: Number(data.completed) || 0,
+        total: Number(data.total) || BRD_SECTION_ORDER.length,
+      });
+    } else if (event === 'done') {
+      result.done = data as BrdResponse;
+    } else if (event === 'error') {
+      throw new Error(typeof data.error === 'string' ? data.error : 'BRD generation failed');
+    }
+  });
+  if (!result.done) {
+    throw new Error('The connection closed before the BRD finished. Please try again.');
+  }
+  return result.done;
+}
+
+/** Text that is still being written; stays scrolled to the newest line. */
+function StreamingText({ text, className }: { text: string; className: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return (
+    <div ref={ref} className={`whitespace-pre-wrap break-words overflow-y-auto ${className}`} aria-busy="true">
+      {text}
+      <span className="inline-block w-1.5 h-3 ml-0.5 align-middle bg-[#45c4b0] animate-pulse" />
+    </div>
+  );
+}
+
+const BRD_SECTION_LABELS: Record<string, string> = {
+  purpose: 'Purpose',
+  business_rules: 'Business rules',
+  data_inputs_outputs: 'Data inputs/outputs',
+  processing_logic: 'Processing logic',
+  dependencies: 'Dependencies',
+  error_handling: 'Error handling',
+  downstream_effects: 'Downstream effects',
+};
 
 // ---------------------------------------------------------------------------
 // Parse summary text for line references and render as clickable chips
@@ -366,6 +504,34 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [brdCached, setBrdCached] = useState(false);
 
   const [brdGeneratedAt, setBrdGeneratedAt] = useState<string>('');
+  // Progress while BRD sections stream in, and sections that could not be generated
+  const [brdProgress, setBrdProgress] = useState<{ completed: number; total: number } | null>(null);
+  const [brdFailedSections, setBrdFailedSections] = useState<string[]>([]);
+  // Identifies the latest BRD request so a superseded one cannot overwrite it
+  const brdRequestId = useRef(0);
+
+  // Review text shown while it is being written (updated at most once per frame)
+  const [streamingText, setStreamingText] = useState('');
+  const streamFrame = useRef<number | null>(null);
+  const pendingStreamText = useRef('');
+  const showStreamingText = useCallback((text: string) => {
+    pendingStreamText.current = text;
+    if (streamFrame.current === null) {
+      streamFrame.current = requestAnimationFrame(() => {
+        streamFrame.current = null;
+        setStreamingText(pendingStreamText.current);
+      });
+    }
+  }, []);
+  const clearStreamingText = useCallback(() => {
+    if (streamFrame.current !== null) cancelAnimationFrame(streamFrame.current);
+    streamFrame.current = null;
+    pendingStreamText.current = '';
+    setStreamingText('');
+  }, []);
+  useEffect(() => () => {
+    if (streamFrame.current !== null) cancelAnimationFrame(streamFrame.current);
+  }, []);
 
   // Freshness check state
   const [brdUpdateAvailable, setBrdUpdateAvailable] = useState(false);
@@ -569,25 +735,16 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     // Highlight the selected lines immediately
     setHighlightedLines({ start: startLine, end: endLine });
 
+    clearStreamingText();
     try {
-      const resp = await fetch('/api/demystifier/business-review', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          snippet,
-          file_path: selectedFile,
-          repo_url: repoUrl,
-          start_line: startLine,
-          ...(testingMode && { testing_mode: true }),
-        }),
-      });
-
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: 'Analysis failed' }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
-      }
-
-      const data = await resp.json();
+      const summary = await fetchReviewSummary({
+        snippet,
+        file_path: selectedFile,
+        repo_url: repoUrl,
+        start_line: startLine,
+        ...(testingMode && { testing_mode: true }),
+      }, showStreamingText);
+      const data = { summary };
 
       const entry: ReviewEntry = {
         id: nextId.current++,
@@ -610,6 +767,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       setError(e instanceof Error ? e.message : 'Unknown error');
     } finally {
       setLoading(false);
+      clearStreamingText();
     }
   }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents]);
 
@@ -619,25 +777,16 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
     setHighlightedLines({ start: oldReview.startLine, end: oldReview.endLine });
 
+    clearStreamingText();
     try {
-      const resp = await fetch('/api/demystifier/business-review', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          snippet: oldReview.snippet,
-          file_path: oldReview.filePath,
-          repo_url: repoUrl,
-          start_line: oldReview.startLine,
-          ...(testingMode && { testing_mode: true }),
-        }),
-      });
-
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: 'Analysis failed' }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
-      }
-
-      const data = await resp.json();
+      const summary = await fetchReviewSummary({
+        snippet: oldReview.snippet,
+        file_path: oldReview.filePath,
+        repo_url: repoUrl,
+        start_line: oldReview.startLine,
+        ...(testingMode && { testing_mode: true }),
+      }, showStreamingText);
+      const data = { summary };
 
       const updated: ReviewEntry = {
         ...oldReview,
@@ -651,6 +800,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       setError(e instanceof Error ? e.message : 'Unknown error');
     } finally {
       setLoading(false);
+      clearStreamingText();
     }
   }, [repoUrl]);
 
@@ -672,6 +822,10 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setBrdData(null);
     setBrdError(null);
     setBrdCached(false);
+    setBrdProgress(null);
+    setBrdFailedSections([]);
+    const requestId = ++brdRequestId.current;
+    const isCurrent = () => brdRequestId.current === requestId;
     setBrdLoading(true);
     setBrdLoadingStage('Checking for cached BRD...');
     setBrdLoadingDetail('');
@@ -709,29 +863,37 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         );
       } else {
         setBrdLoadingStage('No cached BRD — generating via AI...');
-        setBrdLoadingDetail('Full program analysis with LLM · ~30-90s');
+        setBrdLoadingDetail('Sections appear here as each one is ready');
       }
+      if (!isCurrent()) return;
 
-      const resp = await fetch('/api/demystifier/program-brd', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          program_content: programContent,
-          file_path: filePath,
-          repo_url: repoUrl,
-          commit_sha: commitSha,
-          branch,
-          ...(testingMode && { testing_mode: true }),
-        }),
+      const programName = filePath.split('/').pop() || filePath;
+      const programId = programName.replace('.cbl', '').replace('.CBL', '');
+      const data = await fetchProgramBrd({
+        program_content: programContent,
+        file_path: filePath,
+        repo_url: repoUrl,
+        commit_sha: commitSha,
+        branch,
+        ...(testingMode && { testing_mode: true }),
+      }, progress => {
+        if (!isCurrent()) return;
+        setBrdProgress({ completed: progress.completed, total: progress.total });
+        if (progress.error !== undefined) {
+          setBrdFailedSections(prev => [...prev, progress.key]);
+          return;
+        }
+        // Show each section as soon as it arrives
+        setBrdData(prev => ({
+          program_id: prev?.program_id ?? programId,
+          program_name: prev?.program_name ?? programName,
+          sections: orderBrdSections({ ...(prev?.sections ?? {}), [progress.key]: progress.value }),
+        }));
       });
+      if (!isCurrent()) return;
 
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: 'BRD generation failed' }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
-      }
-
-      const data = await resp.json();
       if (data.brd) {
+        setBrdFailedSections(Object.keys(data.failed_sections ?? {}));
         setBrdData(data.brd);
         setBrdCached(data.cached ?? false);
         setBrdGeneratedAt(data.generated_at ?? '');
@@ -762,9 +924,12 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         setBrdError('No BRD data returned from API');
       }
     } catch (e) {
-      setBrdError(e instanceof Error ? e.message : 'Unknown error');
+      if (isCurrent()) setBrdError(e instanceof Error ? e.message : 'Unknown error');
     } finally {
-      setBrdLoading(false);
+      if (isCurrent()) {
+        setBrdLoading(false);
+        setBrdProgress(null);
+      }
     }
   }, [repoUrl, commitSha, branch, rightPanelMode, brdFilePath, fileContents]);
 
@@ -1259,11 +1424,15 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               >
                 <div className="flex items-center gap-2 mb-2">
                   <div className="w-3 h-3 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin" />
-                  <span className="text-[11px] text-[#7a869a]">Analyzing...</span>
+                  <span className="text-[11px] text-[#7a869a]">{streamingText ? 'Writing review...' : 'Analyzing...'}</span>
                 </div>
-                <pre className="text-[10px] text-[#5b6577] whitespace-pre-wrap break-all max-h-12 overflow-hidden">
-                  {selectedText.slice(0, 150)}{selectedText.length > 150 ? '...' : ''}
-                </pre>
+                {streamingText ? (
+                  <StreamingText text={streamingText} className="text-[11px] text-[#c9d4e3] leading-relaxed max-h-48" />
+                ) : (
+                  <pre className="text-[10px] text-[#5b6577] whitespace-pre-wrap break-all max-h-12 overflow-hidden">
+                    {selectedText.slice(0, 150)}{selectedText.length > 150 ? '...' : ''}
+                  </pre>
+                )}
               </div>
             )}
             {overlayReviews.map((review, i) => (
@@ -1341,8 +1510,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
       {/* Right Panel — conditional: BRD cross-ref or Reviews */}
       {rightPanelMode === 'brd' ? (
-        // BRD Cross-Reference Panel
-        brdLoading ? (
+        // BRD Cross-Reference Panel (sections are shown as they arrive)
+        brdLoading && !brdData ? (
           <div className="w-[360px] border-l border-[#1e2736] bg-[#0c1018] flex flex-col">
             <div className="flex items-center justify-between px-3 py-2.5 border-b border-[#1e2736]">
               <span
@@ -1395,6 +1564,14 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           </div>
         ) : brdData ? (
           <div className="w-[360px] border-l border-[#1e2736] bg-[#0c1018] flex flex-col min-h-0 overflow-hidden">
+            {brdLoading ? (
+              <div className="px-3 py-1.5 border-b border-[#1e2736] bg-[#58b0ff08] flex items-center gap-2" role="status">
+                <div className="w-3 h-3 border-2 border-[#58b0ff] border-t-transparent rounded-full animate-spin shrink-0" />
+                <span className="text-[9px] text-[#9fb0c6]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                  Generating BRD · {brdProgress ? `${brdProgress.completed} of ${brdProgress.total}` : '0'} sections done
+                </span>
+              </div>
+            ) : (
             <div className={`px-3 py-1 border-b border-[#1e2736] flex items-center gap-2 ${
               brdCached ? 'bg-[#45c4b010]' : 'bg-[#58b0ff08]'
             }`}>
@@ -1415,7 +1592,17 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 {brdCached ? 'Served from cache — code unchanged' : 'Newly generated from source'}
               </span>
             </div>
-            {brdGeneratedAt && (
+            )}
+            {brdFailedSections.length > 0 && (
+              <div className="px-3 py-1.5 bg-[#d2992210] border-b border-[#d2992230]">
+                <p className="text-[9px] text-[#d29922] leading-relaxed" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                  {brdFailedSections.length === 1 ? 'Section' : 'Sections'} not generated:{' '}
+                  {brdFailedSections.map(k => BRD_SECTION_LABELS[k] ?? k).join(', ')}.
+                  {!brdLoading && ' This BRD was not cached — close and reopen it to try again.'}
+                </p>
+              </div>
+            )}
+            {brdGeneratedAt && !brdLoading && (
               <div className="px-3 py-1 border-b border-[#1e2736]">
                 <span
                   className="text-[9px] text-[#5b6577]"
@@ -1426,7 +1613,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 </span>
               </div>
             )}
-            {brdUpdateAvailable && brdLatestCommitInfo && (
+            {brdUpdateAvailable && brdLatestCommitInfo && !brdLoading && (
               <div className="px-3 py-2 bg-[#d2992210] border-b border-[#d2992230]">
                 <div className="flex items-start gap-2">
                   <span className="text-[11px] leading-none mt-0.5" style={{ color: '#d29922' }}>&#9888;</span>
@@ -1546,14 +1733,18 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 <div className="flex items-center gap-2 mb-2">
                   <div className="w-3 h-3 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin" />
                   <span className="text-[11px] text-[#7a869a]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                    Analyzing...
+                    {streamingText ? 'Writing review...' : 'Analyzing...'}
                   </span>
                 </div>
-                <div className="bg-[#111823] border border-[#232c3c] rounded-md p-2 mb-2">
-                  <pre className="text-[10px] text-[#5b6577] whitespace-pre-wrap break-all max-h-16 overflow-hidden" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                    {selectedText.slice(0, 200)}{selectedText.length > 200 ? '...' : ''}
-                  </pre>
-                </div>
+                {streamingText ? (
+                  <StreamingText text={streamingText} className="text-[12px] text-[#c9d4e3] leading-relaxed max-h-80" />
+                ) : (
+                  <div className="bg-[#111823] border border-[#232c3c] rounded-md p-2 mb-2">
+                    <pre className="text-[10px] text-[#5b6577] whitespace-pre-wrap break-all max-h-16 overflow-hidden" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                      {selectedText.slice(0, 200)}{selectedText.length > 200 ? '...' : ''}
+                    </pre>
+                  </div>
+                )}
               </div>
             )}
 
