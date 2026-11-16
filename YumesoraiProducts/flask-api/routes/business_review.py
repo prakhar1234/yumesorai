@@ -41,18 +41,24 @@ def business_review():
     if data is None:
         return jsonify({"error": "Request body must be valid JSON"}), 400
 
-    snippet = data.get("snippet", "").strip()
-    if not snippet:
+    # Keep the snippet exactly as sent (no strip): leading blank lines and
+    # indentation are part of the numbered lines.
+    snippet = data.get("snippet", "")
+    if not isinstance(snippet, str) or not snippet.strip():
         return jsonify({"error": "snippet is required"}), 400
 
     file_path = data.get("file_path", "unknown")
     repo_url = data.get("repo_url", "")
-    start_line = data.get("start_line", 1)
+    try:
+        start_line = max(1, int(data.get("start_line", 1)))
+    except (TypeError, ValueError):
+        return jsonify({"error": "start_line must be a positive integer"}), 400
 
-    # Prefix each line with its original line number so the LLM can reference them
+    # Prefix each line with its original line number so the LLM can reference
+    # them. Split on "\n" only, exactly like the code viewer, so numbers match.
     numbered_lines = []
-    for i, line in enumerate(snippet.splitlines(), start=start_line):
-        numbered_lines.append(f"L{i}: {line}")
+    for i, line in enumerate(snippet.split("\n"), start=start_line):
+        numbered_lines.append(f"L{i}: {line.rstrip(chr(13))}")
     numbered_snippet = "\n".join(numbered_lines)
 
     user_prompt = f"File: {file_path}\n\n```cobol\n{numbered_snippet}\n```"

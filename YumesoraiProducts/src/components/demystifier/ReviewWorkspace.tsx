@@ -548,15 +548,23 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const handleReview = useCallback(async () => {
     if (!selectedText) return;
 
+    // The selection only decides WHICH lines are reviewed; the text is taken
+    // from the file itself. selection.toString() drops blank lines and the
+    // first line's indentation, which shifted every later line number.
+    if (!selectedLineRange) {
+      setError('Select code inside the editor to review it.');
+      setReviewButtonPos(null);
+      return;
+    }
+    const startLine = selectedLineRange.start;
+    const endLine = selectedLineRange.end;
+    const fileLines = (fileContents[selectedFile] ?? '').split('\n');
+    const snippet = fileLines.slice(startLine - 1, endLine).join('\n');
+    if (!snippet.trim()) return;
+
     setLoading(true);
     setError(null);
     setReviewButtonPos(null);
-
-    const snippet = selectedText;
-
-    // Use the DOM-derived line range (accurate), fall back to counting snippet lines
-    const startLine = selectedLineRange?.start ?? 1;
-    const endLine = selectedLineRange?.end ?? (startLine + snippet.split('\n').length - 1);
 
     // Highlight the selected lines immediately
     setHighlightedLines({ start: startLine, end: endLine });
@@ -603,7 +611,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     } finally {
       setLoading(false);
     }
-  }, [selectedText, selectedFile, repoUrl, selectedLineRange]);
+  }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents]);
 
   const handleRegenerate = useCallback(async (oldReview: ReviewEntry) => {
     setLoading(true);

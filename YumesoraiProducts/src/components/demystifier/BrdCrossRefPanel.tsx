@@ -37,9 +37,13 @@ function LineChip({
   isActive: boolean;
   onClick: () => void;
 }) {
+  // Unverified: the server could not find this snippet in the source, so the
+  // line numbers are the model's estimate. Still clickable, but marked.
+  const unverified = codeRef.verified === false;
+  const lines = unverified ? `~${codeRef.lines}` : codeRef.lines;
   const label = codeRef.paragraph
-    ? `${codeRef.paragraph}:${codeRef.lines}`
-    : `lines ${codeRef.lines}`;
+    ? `${codeRef.paragraph}:${lines}`
+    : `lines ${lines}`;
 
   return (
     <button
@@ -47,11 +51,13 @@ function LineChip({
       className="inline-flex items-center gap-1 text-[9px] rounded px-1.5 py-0.5 transition-colors"
       style={{
         fontFamily: "'IBM Plex Mono', monospace",
-        color: isActive ? '#45c4b0' : '#d29922',
-        backgroundColor: isActive ? '#45c4b015' : '#d2992215',
-        border: `1px solid ${isActive ? '#45c4b040' : '#d2992230'}`,
+        color: isActive ? '#45c4b0' : unverified ? '#7a869a' : '#d29922',
+        backgroundColor: isActive ? '#45c4b015' : unverified ? '#7a869a12' : '#d2992215',
+        border: `1px ${unverified ? 'dashed' : 'solid'} ${isActive ? '#45c4b040' : unverified ? '#7a869a50' : '#d2992230'}`,
       }}
-      title={`Navigate to ${codeRef.paragraph || ''} lines ${codeRef.lines}`}
+      title={unverified
+        ? `Approximate location (not verified against the source): ${codeRef.paragraph || ''} lines ${codeRef.lines}`
+        : `Navigate to ${codeRef.paragraph || ''} lines ${codeRef.lines}`}
     >
       {label}
     </button>

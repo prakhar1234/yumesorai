@@ -29,6 +29,13 @@ export interface CodeReference {
   paragraph: string;
   lines: string;
   snippet: string;
+  /** false when the server could not find the snippet in the source, so `lines` is the model's estimate. */
+  verified?: boolean;
+}
+
+/** "lines 129-136", marked when the location could not be verified against the source. */
+export function linesLabel(cr: Pick<CodeReference, 'lines' | 'verified'>): string {
+  return cr.verified === false ? `lines ~${cr.lines} (approximate, not verified)` : `lines ${cr.lines}`;
 }
 
 export interface TraceableItemData {
@@ -143,8 +150,11 @@ function CodeTraceBlock({ codeRef }: { codeRef: CodeReference }) {
           {codeRef.paragraph}
         </span>
         {codeRef.lines && (
-          <span className="text-[9px] text-[#5b6577]">
-            lines {codeRef.lines}
+          <span
+            className="text-[9px] text-[#5b6577]"
+            title={codeRef.verified === false ? 'This location could not be verified against the source; it may be approximate.' : undefined}
+          >
+            {linesLabel(codeRef)}
           </span>
         )}
       </div>
@@ -266,7 +276,7 @@ function renderValueToMarkdown(value: unknown, lines: string[], depth: number): 
       lines.push(`- ${item.statement}`);
       if (item.code_references && item.code_references.length > 0) {
         for (const cr of item.code_references) {
-          lines.push(`  - **${cr.paragraph}** (lines ${cr.lines})`);
+          lines.push(`  - **${cr.paragraph}** (${linesLabel(cr)})`);
           if (cr.snippet) {
             lines.push('    ```cobol');
             for (const sl of cr.snippet.split('\n')) {
@@ -289,7 +299,7 @@ function renderValueToMarkdown(value: unknown, lines: string[], depth: number): 
         lines.push(`- ${item.statement}`);
         if (item.code_references && item.code_references.length > 0) {
           for (const cr of item.code_references) {
-            lines.push(`  - **${cr.paragraph}** (lines ${cr.lines})`);
+            lines.push(`  - **${cr.paragraph}** (${linesLabel(cr)})`);
             if (cr.snippet) {
               lines.push('    ```cobol');
               for (const sl of cr.snippet.split('\n')) {
@@ -386,7 +396,7 @@ function renderValueToPdf(
           doc.setFont('helvetica', 'italic');
           doc.setFontSize(8);
           doc.setTextColor(100, 100, 100);
-          doc.text(`${cr.paragraph} (lines ${cr.lines})`, x + 6, y);
+          doc.text(`${cr.paragraph} (${linesLabel(cr)})`, x + 6, y);
           y += PDF_CODE_LINE_HEIGHT + 1;
           if (cr.snippet) {
             const snippetLines = cr.snippet.split('\n');

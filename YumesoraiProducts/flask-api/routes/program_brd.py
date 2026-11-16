@@ -10,6 +10,7 @@ from config import Config
 from services.brd_cache import get_cached_brd, save_brd_cache, check_brd_freshness, delete_cached_brd
 from services.code_edits_cache import save_code_edits
 from services.github_files import _parse_github_url
+from services.line_refs import number_lines, reanchor_brd_sections
 from services.llm_provider import get_provider, get_model_from_request
 
 logger = logging.getLogger(__name__)
@@ -53,14 +54,33 @@ SYSTEM_PROMPT = (
     "mechanism (abend handling, error flags, rollback, logging).\n"
     "7. \"downstream_effects\" - An array of traceable items, one per downstream "
     "system, process, or report affected by this program's output.\n\n"
+    "The source is shown with each line prefixed by its line number as 'Lnnn: '.\n\n"
     "Rules for code_references:\n"
     "- \"paragraph\": The COBOL paragraph or section name (e.g. \"2100-VALIDATE-RECORD\").\n"
-    "- \"lines\": The line range in the source (e.g. \"129-136\").\n"
-    "- \"snippet\": Quote the exact COBOL source lines, preserving original indentation. "
-    "Keep snippets concise (typically 3-10 lines). Use \"...\" to abbreviate long blocks.\n"
+    "- \"lines\": The line range taken from the 'Lnnn:' prefixes (e.g. \"129-136\"). "
+    "Never count lines yourself and never use sequence numbers printed in columns 1-6 or 73-80.\n"
+    "- \"snippet\": Quote the exact COBOL source lines verbatim, WITHOUT the 'Lnnn: ' prefix, "
+    "preserving original indentation. Do not reflow or merge lines. "
+    "Keep snippets concise (typically 3-10 lines). Use \"...\" on its own line to abbreviate long blocks.\n"
     "- Every traceable item must have at least one code_reference.\n\n"
     "Return ONLY the JSON object, no markdown fences, no commentary."
 )
+
+
+def _verify_line_references(brd: dict, program_content: str) -> dict:
+    """Return a copy of ``brd`` whose code references point at the real lines.
+
+    Each reference's ``lines`` is set from where its quoted snippet actually is
+    in ``program_content``; references whose snippet cannot be found keep the
+    model's numbers and get ``verified: False``. Never raises: on any error the
+    BRD is returned unchanged.
+    """
+    try:
+        sections, stats = reanchor_brd_sections(brd.get("sections", {}), program_content)
+        return {**brd, "sections": sections, "line_check": stats}
+    except Exception as e:  # pragma: no cover - defensive
+        logger.warning("Line reference verification failed: %s", e)
+        return brd
 
 
 def _extract_program_id(file_path: str) -> tuple[str, str]:
@@ -88,8 +108,10 @@ def program_brd():
     if data is None:
         return jsonify({"error": "Request body must be valid JSON"}), 400
 
-    program_content = data.get("program_content", "").strip()
-    if not program_content:
+    # Keep the content exactly as shown in the code viewer: stripping leading
+    # blank lines would shift every line number by that many lines.
+    program_content = data.get("program_content", "")
+    if not isinstance(program_content, str) or not program_content.strip():
         return jsonify({"error": "program_content is required"}), 400
 
     file_path = data.get("file_path", "unknown")
@@ -115,14 +137,18 @@ def program_brd():
                 "Serving cached BRD for %s/%s@%s program=%s (sha=%s)",
                 owner, repo, branch, program_id, commit_sha[:8],
             )
+            # Re-anchor on every serve so BRDs cached before line verification
+            # existed are corrected too (cheap and deterministic, no LLM call).
             return jsonify({
-                "brd": cached["brd"],
+                "brd": _verify_line_references(cached["brd"], program_content),
                 "cached": True,
                 "generated_at": cached.get("generated_at", ""),
             })
 
     # --- Generate via LLM ---
-    user_prompt = f"File: {file_path}\n\n```cobol\n{program_content}\n```"
+    # Number every line exactly like the code viewer so the model can cite
+    # real line numbers instead of counting (it drifts by hundreds of lines).
+    user_prompt = f"File: {file_path}\n\n```cobol\n{number_lines(program_content)}\n```"
     if repo_url:
         user_prompt = f"Repository: {repo_url}\n{user_prompt}"
 
@@ -152,11 +178,11 @@ def program_brd():
 
         sections = json.loads(cleaned)
 
-        brd_data = {
+        brd_data = _verify_line_references({
             "program_id": program_id,
             "program_name": program_name,
             "sections": sections,
-        }
+        }, program_content)
 
         # --- Save to cache ---
         generated_at = ""
