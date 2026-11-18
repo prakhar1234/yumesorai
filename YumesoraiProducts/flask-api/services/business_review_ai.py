@@ -24,6 +24,36 @@ logger = logging.getLogger(__name__)
 # Stop reasons meaning the answer was cut off by a size limit.
 CUT_OFF_STOP_REASONS = ("max_tokens", "model_context_window_exceeded")
 
+# (model id prefix, context window, output cap) in tokens. Asking for more
+# output than a model's cap is rejected by the API, so the cap is per model.
+# The 4.5 models' cap is 64,000 (65,536 is over it). Sonnet 4.5's 1M window
+# needs a beta header we don't send, so it is 200K here.
+_MODEL_LIMITS = (
+    ("claude-haiku-4-5", 200_000, 64_000),
+    ("claude-sonnet-4-5", 200_000, 64_000),
+    ("claude-opus-4-5", 200_000, 64_000),
+    ("claude-opus-4-1", 200_000, 32_000),
+    ("claude-opus-4-2", 200_000, 32_000),     # claude-opus-4-20250514
+    ("claude-sonnet-4-2", 200_000, 64_000),   # claude-sonnet-4-20250514
+    ("claude-sonnet-4-6", 1_000_000, 128_000),
+    ("claude-opus-4-6", 1_000_000, 128_000),
+    ("claude-opus-4-7", 1_000_000, 128_000),
+    ("claude-opus-4-8", 1_000_000, 128_000),
+    ("claude-opus-5", 1_000_000, 128_000),
+    ("claude-sonnet-5", 1_000_000, 128_000),
+    ("claude-haiku-5", 1_000_000, 128_000),
+    ("claude-fable-5", 1_000_000, 128_000),
+)
+_DEFAULT_LIMITS = (200_000, 64_000)
+
+
+def model_limits(model: str) -> tuple[int, int]:
+    """Return (context window, output cap) in tokens for a model id."""
+    for prefix, context, output in _MODEL_LIMITS:
+        if model.startswith(prefix):
+            return context, output
+    return _DEFAULT_LIMITS
+
 
 @dataclass
 class StreamResult:

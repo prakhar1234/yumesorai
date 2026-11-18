@@ -10,11 +10,26 @@ from config import Config
 from services.brd_cache import get_cached_brd, save_brd_cache, check_brd_freshness, delete_cached_brd
 from services.code_edits_cache import save_code_edits
 from services.github_files import _parse_github_url
+from services.business_review_ai import (
+    CUT_OFF_STOP_REASONS, describe_ai_error, model_limits, stream_text,
+)
 from services.llm_provider import get_provider, get_model_from_request
 
 logger = logging.getLogger(__name__)
 
 program_brd_bp = Blueprint("program_brd", __name__)
+
+# Stop the AI call here so a slow BRD fails cleanly: under the BRD proxy's
+# 300 s limit and gunicorn's 300 s worker timeout (Dockerfile.flask).
+BRD_DEADLINE_S = 280
+# Size check before calling the AI. Input is estimated at 4 characters per
+# token; BRD output grows about 2,500 + 12.5 tokens per program line (fitted
+# on 7 real BRDs, docs/business-review-scaling-plan.md section 1).
+CHARS_PER_TOKEN = 4
+BRD_OUTPUT_BASE_TOKENS = 2_500
+BRD_OUTPUT_TOKENS_PER_LINE = 12.5
+
+TOO_LARGE_ADVICE = "Review it in sections with the selection review instead."
 
 SYSTEM_PROMPT = (
     "You are a senior COBOL business analyst. Given the full source code of a COBOL "
@@ -125,33 +140,90 @@ def program_brd():
     user_prompt = f"File: {file_path}\n\n```cobol\n{program_content}\n```"
     if repo_url:
         user_prompt = f"Repository: {repo_url}\n{user_prompt}"
+    n_lines = program_content.count("\n") + 1
+    too_large_msg = f"Program too large for one BRD ({n_lines:,} lines). {TOO_LARGE_ADVICE}"
 
     try:
         provider = get_provider(Config, model_override=get_model_from_request())
+    except Exception as e:
+        logger.error("Program BRD provider error: %s", e, exc_info=True)
+        message, status = describe_ai_error(e, too_large=too_large_msg)
+        return jsonify({"error": message}), status
 
-        if hasattr(provider, "client") and hasattr(provider, "model"):
-            # Anthropic provider
-            collected = []
-            with provider.client.messages.stream(
-                model=provider.model,
-                max_tokens=65536,
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": user_prompt}],
-            ) as stream:
-                for text in stream.text_stream:
-                    collected.append(text)
-            raw = "".join(collected).strip()
-        else:
-            # Fallback: use analyze and extract text
-            result = provider.analyze(SYSTEM_PROMPT, user_prompt)
-            raw = str(result)
+    if hasattr(provider, "client") and hasattr(provider, "model"):
+        # Anthropic provider
+        context_window, max_output = model_limits(provider.model)
+        est_input = (len(SYSTEM_PROMPT) + len(user_prompt)) / CHARS_PER_TOKEN
+        est_output = BRD_OUTPUT_BASE_TOKENS + BRD_OUTPUT_TOKENS_PER_LINE * n_lines
+        if est_output > max_output or est_input + est_output > context_window:
+            # Largest program that fits, at this program's characters per line
+            tokens_per_line = est_input / n_lines + BRD_OUTPUT_TOKENS_PER_LINE
+            fit = min((max_output - BRD_OUTPUT_BASE_TOKENS) / BRD_OUTPUT_TOKENS_PER_LINE,
+                      (context_window - BRD_OUTPUT_BASE_TOKENS) / tokens_per_line)
+            fit = max(int(fit) // 100 * 100, 100)
+            logger.warning("BRD refused before the AI call: %d lines, ~%d input + ~%d output tokens "
+                           "(model %s: %d context, %d output)", n_lines, est_input, est_output,
+                           provider.model, context_window, max_output)
+            return jsonify({
+                "error": (f"Program too large for one BRD ({n_lines:,} lines). The current AI "
+                          f"model can write a BRD for programs up to about {fit:,} lines. "
+                          f"{TOO_LARGE_ADVICE}"),
+                "code": "program_too_large",
+            }), 413
 
-        # Strip markdown fences if the LLM wrapped the JSON
-        cleaned = re.sub(r"^```(?:json)?\s*", "", raw)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+        result = stream_text(
+            provider.client,
+            deadline_s=BRD_DEADLINE_S,
+            model=provider.model,
+            max_tokens=max_output,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_prompt}],
+        )
+        if result.error is not None:
+            logger.error("Program BRD AI error: %s", result.error, exc_info=result.error)
+            message, status = describe_ai_error(result.error, too_large=too_large_msg)
+            return jsonify({"error": message}), status
+        if result.timed_out:
+            logger.warning("Program BRD hit the %ss deadline (%d lines, %d chars received)",
+                           BRD_DEADLINE_S, n_lines, len(result.text))
+            return jsonify({
+                "error": (f"BRD generation took longer than {BRD_DEADLINE_S} s and was stopped, "
+                          f"so no BRD was produced. This program ({n_lines:,} lines) is probably "
+                          f"too large for one BRD at the current AI speed. {TOO_LARGE_ADVICE}"),
+                "code": "deadline",
+            }), 504
+        if result.stop_reason in CUT_OFF_STOP_REASONS:
+            limit = "output limit" if result.stop_reason == "max_tokens" else "context window"
+            logger.warning("Program BRD cut off by %s (%d lines)", result.stop_reason, n_lines)
+            return jsonify({
+                "error": (f"Program too large for one BRD ({n_lines:,} lines): the AI's answer "
+                          f"was cut off at the model's {limit}. {TOO_LARGE_ADVICE}"),
+                "code": "program_too_large",
+            }), 422
+        if result.stop_reason == "refusal":
+            return jsonify({"error": "The AI declined to write a BRD for this program."}), 422
+        raw = result.text.strip()
+    else:
+        # Fallback: use analyze and extract text
+        try:
+            raw = str(provider.analyze(SYSTEM_PROMPT, user_prompt))
+        except Exception as e:
+            logger.error("Program BRD error: %s", e, exc_info=True)
+            message, status = describe_ai_error(e, too_large=too_large_msg)
+            return jsonify({"error": message}), status
 
+    # Strip markdown fences if the LLM wrapped the JSON
+    cleaned = re.sub(r"^```(?:json)?\s*", "", raw)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
         sections = json.loads(cleaned)
+    except json.JSONDecodeError as e:
+        logger.error("BRD JSON parse error: %s\nRaw: %s", e, raw[:500])
+        return jsonify({
+            "error": "The AI's BRD could not be read (it was not valid JSON). Try generating it again.",
+        }), 502
 
+    try:
         brd_data = {
             "program_id": program_id,
             "program_name": program_name,
@@ -175,13 +247,9 @@ def program_brd():
             "generated_at": generated_at,
         })
 
-    except json.JSONDecodeError as e:
-        logger.error("BRD JSON parse error: %s\nRaw: %s", e, raw[:500] if 'raw' in dir() else 'N/A')
-        return jsonify({"error": f"Failed to parse BRD response as JSON: {str(e)}"}), 502
-
     except Exception as e:
         logger.error("Program BRD error: %s", e, exc_info=True)
-        return jsonify({"error": f"BRD generation failed: {str(e)}"}), 500
+        return jsonify({"error": "The BRD was generated but could not be saved. Try again."}), 500
 
 
 @program_brd_bp.route("/api/program-brd/check-freshness", methods=["POST"])
