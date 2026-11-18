@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import { useState, useCallback, useRef, useEffect, useMemo, memo } from 'react';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { useTestingMode } from './TestingModeContext';
@@ -261,8 +261,7 @@ function buildFileTree(sources: SourceFile[]): FolderEntry[] {
   const folders = new Map<string, FileEntry[]>();
 
   for (const src of sources) {
-    const lastSlash = src.path.lastIndexOf('/');
-    const dir = lastSlash >= 0 ? src.path.substring(0, lastSlash) : '.';
+    const dir = folderOf(src.path);
 
     if (!folders.has(dir)) {
       folders.set(dir, []);
@@ -289,6 +288,106 @@ function buildFileTree(sources: SourceFile[]): FolderEntry[] {
       children: children.sort((a, b) => a.name.localeCompare(b.name)),
     }));
 }
+
+function folderOf(path: string): string {
+  const lastSlash = path.lastIndexOf('/');
+  return lastSlash >= 0 ? path.substring(0, lastSlash) : '.';
+}
+
+// ---------------------------------------------------------------------------
+// File tree (memoised: a click redraws only the folders and rows it changes)
+// ---------------------------------------------------------------------------
+const FileTreeRow = memo(function FileTreeRow({ file, selected, brdActive, onSelect, onBrd }: {
+  file: FileEntry;
+  selected: boolean;
+  brdActive: boolean;
+  onSelect: (path: string) => void;
+  onBrd: (path: string) => void;
+}) {
+  return (
+    <div className="group flex items-center">
+      <button
+        onClick={() => onSelect(file.path)}
+        className={`flex items-center justify-between flex-1 min-w-0 pl-7 pr-1 py-1 text-left transition-colors ${
+          selected
+            ? 'bg-[#182233] text-[#e6edf7]'
+            : 'text-[#9fb0c6] hover:bg-[#111823]'
+        }`}
+      >
+        <span
+          className="text-[11px] truncate"
+          style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+        >
+          {file.name}
+        </span>
+        <span
+          className="text-[9px] text-[#5b6577] ml-2 shrink-0"
+          style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+        >
+          {file.loc.toLocaleString()}
+        </span>
+      </button>
+      {file.type === 'cbl' && (
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onBrd(file.path);
+          }}
+          className={`text-[9px] px-1.5 pr-2 py-1 transition-all shrink-0 ${
+            brdActive
+              ? 'opacity-100 text-[#0a0e14] bg-[#45c4b0] rounded-sm'
+              : 'opacity-0 group-hover:opacity-100 text-[#45c4b0] hover:text-[#3aad9c]'
+          }`}
+          style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+          title={brdActive ? 'Close BRD panel' : 'Generate Business Requirements Document'}
+        >
+          BRD
+        </button>
+      )}
+    </div>
+  );
+});
+
+// selectedPath / brdActivePath are passed only to the folder that contains them (else ''),
+// so other folders keep equal props and skip redrawing.
+const FileTreeFolder = memo(function FileTreeFolder({ folder, expanded, selectedPath, brdActivePath, onToggle, onSelect, onBrd }: {
+  folder: FolderEntry;
+  expanded: boolean;
+  selectedPath: string;
+  brdActivePath: string;
+  onToggle: (name: string) => void;
+  onSelect: (path: string) => void;
+  onBrd: (path: string) => void;
+}) {
+  return (
+    <div>
+      <button
+        onClick={() => onToggle(folder.name)}
+        className="flex items-center gap-1.5 w-full px-3 py-1 text-left hover:bg-[#111823] transition-colors"
+      >
+        <span className="text-[10px] text-[#5b6577]">
+          {expanded ? '▾' : '▸'}
+        </span>
+        <span
+          className="text-[11px] text-[#7a869a]"
+          style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+        >
+          {folder.name}/
+        </span>
+      </button>
+      {expanded && folder.children.map(file => (
+        <FileTreeRow
+          key={file.path}
+          file={file}
+          selected={selectedPath === file.path}
+          brdActive={brdActivePath === file.path}
+          onSelect={onSelect}
+          onBrd={onBrd}
+        />
+      ))}
+    </div>
+  );
+});
 
 // ---------------------------------------------------------------------------
 // Syntax highlighting
@@ -350,9 +449,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   // Default to first file
   const firstFile = fileTree[0]?.children[0]?.path || '';
   const [selectedFile, setSelectedFile] = useState<string>(firstFile);
-  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(
-    new Set(fileTree.map(f => f.name))
-  );
+  // Folders start closed: drawing every row of a large repository at once freezes the page.
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [selectedText, setSelectedText] = useState('');
   const [selectedLineRange, setSelectedLineRange] = useState<{ start: number; end: number } | null>(null);
   const [reviewButtonPos, setReviewButtonPos] = useState<{ top: number; left: number } | null>(null);
@@ -877,6 +975,14 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     return match ? match[1] : null;
   }, [content]);
 
+  // File tree props: a stable BRD callback (handleGenerateBrd changes with panel state), and the
+  // folders that hold the selected file and the BRD file, so only those folders redraw on a click.
+  const generateBrdRef = useRef(handleGenerateBrd);
+  generateBrdRef.current = handleGenerateBrd;
+  const generateBrdStable = useCallback((path: string) => generateBrdRef.current(path), []);
+  const selectedFolder = folderOf(selectedFile);
+  const brdActiveFolder = rightPanelMode === 'brd' && brdFilePath ? folderOf(brdFilePath) : null;
+
   // Empty state: no sources loaded
   if (initialSources.length === 0) {
     return (
@@ -952,67 +1058,16 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
         <div className="flex-1 overflow-y-auto py-2">
           {fileTree.map(folder => (
-            <div key={folder.name}>
-              <button
-                onClick={() => toggleFolder(folder.name)}
-                className="flex items-center gap-1.5 w-full px-3 py-1 text-left hover:bg-[#111823] transition-colors"
-              >
-                <span className="text-[10px] text-[#5b6577]">
-                  {expandedFolders.has(folder.name) ? '▾' : '▸'}
-                </span>
-                <span
-                  className="text-[11px] text-[#7a869a]"
-                  style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-                >
-                  {folder.name}/
-                </span>
-              </button>
-              {expandedFolders.has(folder.name) && folder.children.map(file => (
-                <div key={file.path} className="group flex items-center">
-                  <button
-                    onClick={() => setSelectedFile(file.path)}
-                    className={`flex items-center justify-between flex-1 min-w-0 pl-7 pr-1 py-1 text-left transition-colors ${
-                      selectedFile === file.path
-                        ? 'bg-[#182233] text-[#e6edf7]'
-                        : 'text-[#9fb0c6] hover:bg-[#111823]'
-                    }`}
-                  >
-                    <span
-                      className="text-[11px] truncate"
-                      style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-                    >
-                      {file.name}
-                    </span>
-                    <span
-                      className="text-[9px] text-[#5b6577] ml-2 shrink-0"
-                      style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-                    >
-                      {file.loc.toLocaleString()}
-                    </span>
-                  </button>
-                  {file.type === 'cbl' && (() => {
-                    const isBrdActive = rightPanelMode === 'brd' && brdFilePath === file.path;
-                    return (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleGenerateBrd(file.path);
-                        }}
-                        className={`text-[9px] px-1.5 pr-2 py-1 transition-all shrink-0 ${
-                          isBrdActive
-                            ? 'opacity-100 text-[#0a0e14] bg-[#45c4b0] rounded-sm'
-                            : 'opacity-0 group-hover:opacity-100 text-[#45c4b0] hover:text-[#3aad9c]'
-                        }`}
-                        style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-                        title={isBrdActive ? 'Close BRD panel' : 'Generate Business Requirements Document'}
-                      >
-                        BRD
-                      </button>
-                    );
-                  })()}
-                </div>
-              ))}
-            </div>
+            <FileTreeFolder
+              key={folder.name}
+              folder={folder}
+              expanded={expandedFolders.has(folder.name)}
+              selectedPath={selectedFolder === folder.name ? selectedFile : ''}
+              brdActivePath={brdActiveFolder === folder.name ? brdFilePath : ''}
+              onToggle={toggleFolder}
+              onSelect={setSelectedFile}
+              onBrd={generateBrdStable}
+            />
           ))}
         </div>
       </div>
