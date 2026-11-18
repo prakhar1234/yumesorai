@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import json
 import logging
 import os
@@ -124,6 +125,77 @@ def get_cache_metadata(owner: str, repo: str, branch: str) -> dict | None:
         return None
 
 
+def _meta_path(owner: str, repo: str, branch: str) -> str:
+    return _cache_path(owner, repo, branch)[: -len(".json")] + ".meta.json"
+
+
+def response_gz_path(owner: str, repo: str, branch: str) -> str:
+    """Pre-gzipped /api/sources response for this cache (served without parsing)."""
+    return _cache_path(owner, repo, branch)[: -len(".json")] + ".response.json.gz"
+
+
+def _write_json_with_sources(f, head: dict, sources_json: str) -> None:
+    """Write ``head`` as a JSON object with a pre-serialised "sources" list appended."""
+    f.write(json.dumps(head, ensure_ascii=False)[:-1])
+    f.write(', "sources": ')
+    f.write(sources_json)
+    f.write("}")
+
+
+def _write_response_files(owner: str, repo: str, branch: str, meta: dict, sources_json: str) -> None:
+    """Write the pre-gzipped cached response, then the small metadata file (last, so it never
+    describes a response file that is not there)."""
+    response_head = {
+        "branch": branch,
+        "cached": True,
+        "commit_date": meta["commit_date"],
+        "commit_sha": meta["commit_sha"],
+        "fetched_at": meta["fetched_at"],
+        "file_count": meta["file_count"],
+    }
+
+    def write_gz(tmp: str) -> None:
+        # Level 1: written once per download and read over the local link to Next; speed over size.
+        with gzip.open(tmp, "wt", encoding="utf-8", compresslevel=1) as f:
+            _write_json_with_sources(f, response_head, sources_json)
+
+    _write_atomic(response_gz_path(owner, repo, branch), write_gz)
+
+    def write_meta(tmp: str) -> None:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+
+    _write_atomic(_meta_path(owner, repo, branch), write_meta)
+
+
+def get_cache_meta_fast(owner: str, repo: str, branch: str) -> dict | None:
+    """Metadata of a cache saved with its pre-gzipped response, read without loading the sources.
+
+    Returns None for a cache saved before response files existed (or if they are missing).
+    """
+    meta_path = _meta_path(owner, repo, branch)
+    if not (os.path.isfile(meta_path) and os.path.isfile(response_gz_path(owner, repo, branch))):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning("Failed to read cache metadata %s: %s", meta_path, e)
+        return None
+
+
+def add_response_files(owner: str, repo: str, branch: str, cached: dict) -> None:
+    """Give a cache saved before response files existed its metadata and pre-gzipped response."""
+    sources = cached.get("sources", [])
+    meta = {
+        "commit_sha": cached.get("commit_sha", ""),
+        "commit_date": cached.get("commit_date", ""),
+        "fetched_at": cached.get("fetched_at", ""),
+        "file_count": len(sources),
+    }
+    _write_response_files(owner, repo, branch, meta, json.dumps(sources, ensure_ascii=False))
+
+
 def save_sources_cache(
     owner: str,
     repo: str,
@@ -132,20 +204,27 @@ def save_sources_cache(
     sources: list[dict],
     commit_date: str = "",
 ) -> None:
-    """Write the sources cache JSON file to disk."""
+    """Write the sources cache JSON file to disk, plus its metadata and pre-gzipped response."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     path = _cache_path(owner, repo, branch)
-    data = {
+    meta = {
         "commit_sha": commit_sha,
         "commit_date": commit_date,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
-        "sources": sources,
+        "file_count": len(sources),
     }
+    sources_json = json.dumps(sources, ensure_ascii=False)  # serialised once for both files
+
     def write(tmp: str) -> None:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
+            _write_json_with_sources(
+                f,
+                {"commit_sha": commit_sha, "commit_date": commit_date, "fetched_at": meta["fetched_at"]},
+                sources_json,
+            )
 
     _write_atomic(path, write)
+    _write_response_files(owner, repo, branch, meta, sources_json)
     logger.info(
         "Saved source cache for %s/%s@%s (%d files)",
         owner, repo, branch, len(sources),

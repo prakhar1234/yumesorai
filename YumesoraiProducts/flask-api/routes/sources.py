@@ -1,9 +1,10 @@
 """Flask route for fetching and caching repository source files."""
 from __future__ import annotations
 
+import gzip
 import logging
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request, send_file
 
 from services.github_files import (
     _parse_github_url,
@@ -13,10 +14,13 @@ from services.github_files import (
 )
 from services.source_cache import (
     DownloadLockTimeout,
+    add_response_files,
     download_lock,
+    get_cache_meta_fast,
     get_cache_metadata,
     get_cached_sources,
     is_cache_fresh,
+    response_gz_path,
     save_sources_cache,
 )
 
@@ -100,6 +104,15 @@ def get_sources():
         branch = url_branch
 
     def cached_response_if_fresh():
+        # Fast path: small metadata file + pre-gzipped response, sent from disk without parsing.
+        meta = get_cache_meta_fast(owner, repo, branch)
+        if meta is not None:
+            if not is_cache_fresh(meta.get("commit_sha", ""), meta.get("commit_date", ""), owner, repo, branch):
+                return None
+            logger.info("Serving cached sources for %s/%s@%s (pre-gzipped)", owner, repo, branch)
+            return _send_response_gz(response_gz_path(owner, repo, branch))
+
+        # Cache saved before response files existed: parse it, as before.
         cached = get_cached_sources(owner, repo, branch)
         if not cached:
             return None
@@ -108,6 +121,10 @@ def get_sources():
         if not is_cache_fresh(cached_sha, cached_commit_date, owner, repo, branch):
             return None
         logger.info("Serving cached sources for %s/%s@%s", owner, repo, branch)
+        try:
+            add_response_files(owner, repo, branch, cached)  # next time takes the fast path
+        except Exception as e:
+            logger.warning("Failed to add response files for %s/%s@%s: %s", owner, repo, branch, e)
         return jsonify({
             "sources": cached["sources"],
             "branch": branch,
@@ -135,6 +152,21 @@ def get_sources():
         return jsonify({
             "error": "This repository is still being downloaded by another request. Please try again in a minute.",
         }), 503
+    return response
+
+
+def _send_response_gz(path: str):
+    """Send a pre-gzipped JSON response as is, or decompress it for a client that can't take gzip."""
+    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
+        response = send_file(path, mimetype="application/json", conditional=False, etag=False, max_age=0)
+        response.headers["Content-Encoding"] = "gzip"
+    else:
+        def chunks():
+            with gzip.open(path, "rb") as f:
+                while chunk := f.read(1 << 20):
+                    yield chunk
+        response = Response(chunks(), mimetype="application/json")
+    response.headers["Vary"] = "Accept-Encoding"
     return response
 
 

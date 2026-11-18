@@ -14,13 +14,14 @@ export async function POST(request: NextRequest) {
     }
 
     const controller = new AbortController();
-    // 60-second timeout (source fetching only, no LLM)
+    // 60-second timeout for Flask to start answering (source fetching only, no LLM).
+    // Cleared once headers arrive, so a large body is never cut off mid-stream.
     const timeout = setTimeout(() => controller.abort(), 60000);
 
     try {
       const response = await fetch(`${FLASK_API_URL}/api/sources`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Accept-Encoding': 'gzip' },
         body: JSON.stringify(body),
         signal: controller.signal,
       });
@@ -32,8 +33,19 @@ export async function POST(request: NextRequest) {
         return NextResponse.json(error, { status: response.status });
       }
 
-      const data = await response.json();
-      return NextResponse.json(data);
+      // Stream the body through instead of parsing and rebuilding it (it can be hundreds of MB).
+      // fetch has already decompressed it, so the upstream Content-Encoding and Content-Length
+      // must not be forwarded. Next does not compress route-handler responses, so gzip it here.
+      const headers: Record<string, string> = {
+        'Content-Type': response.headers.get('content-type') || 'application/json',
+        Vary: 'Accept-Encoding',
+      };
+      let stream = response.body;
+      if (stream && /\bgzip\b/i.test(request.headers.get('accept-encoding') || '')) {
+        stream = stream.pipeThrough(new CompressionStream('gzip'));
+        headers['Content-Encoding'] = 'gzip';
+      }
+      return new Response(stream, { status: response.status, headers });
     } catch (err: unknown) {
       clearTimeout(timeout);
       if (err instanceof Error && err.name === 'AbortError') {

@@ -4,3 +4,5 @@ __pycache__/
 data/analyses/
 data/source_cache/*.lock
 data/source_cache/.tmp-*
+data/source_cache/*.meta.json
+data/source_cache/*.response.json.gz
