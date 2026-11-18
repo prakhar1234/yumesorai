@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 const FLASK_API_URL = process.env.FLASK_API_URL || 'http://localhost:5050';
+const REVIEW_PROXY_TIMEOUT_MS = 120_000;
 
 export async function POST(request: NextRequest) {
   try {
@@ -13,8 +14,10 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // Flask stops the AI call at 110 s and returns what it has, so this
+    // limit only fires if Flask itself is stuck.
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 60000);
+    const timeout = setTimeout(() => controller.abort(), REVIEW_PROXY_TIMEOUT_MS);
 
     try {
       const response = await fetch(`${FLASK_API_URL}/api/business-review`, {
@@ -37,7 +40,7 @@ export async function POST(request: NextRequest) {
       clearTimeout(timeout);
       if (err instanceof Error && err.name === 'AbortError') {
         return NextResponse.json(
-          { error: 'Analysis timed out.' },
+          { error: 'The review took longer than 120 s and was stopped. Select fewer lines and try again.' },
           { status: 504 }
         );
       }

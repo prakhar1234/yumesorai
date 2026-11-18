@@ -18,6 +18,13 @@ interface ReviewEntry {
   endLine: number;
 }
 
+// The server flags a summary it had to cut short (output limit or deadline)
+// with a plain notice; keep it visible at the end of the summary.
+function summaryWithNotice(data: { summary?: string; notice?: string }): string {
+  const summary = data.summary || 'No summary returned.';
+  return data.notice ? `${summary}\n\n⚠ ${data.notice}` : summary;
+}
+
 // ---------------------------------------------------------------------------
 // Parse summary text for line references and render as clickable chips
 // Matches patterns like: PARAGRAPH-NAME:123-456, lines 10-20, line 42
@@ -585,7 +592,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         id: nextId.current++,
         snippet,
         filePath: selectedFile,
-        summary: data.summary || 'No summary returned.',
+        summary: summaryWithNotice(data),
         timestamp: new Date(),
         startLine,
         endLine,
@@ -633,7 +640,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
       const updated: ReviewEntry = {
         ...oldReview,
-        summary: data.summary || 'No summary returned.',
+        summary: summaryWithNotice(data),
         timestamp: new Date(),
       };
 
