@@ -12,6 +12,8 @@ from services.github_files import (
     list_branches,
 )
 from services.source_cache import (
+    DownloadLockTimeout,
+    download_lock,
     get_cache_metadata,
     get_cached_sources,
     is_cache_fresh,
@@ -97,24 +99,46 @@ def get_sources():
     if url_branch and branch == "main":
         branch = url_branch
 
+    def cached_response_if_fresh():
+        cached = get_cached_sources(owner, repo, branch)
+        if not cached:
+            return None
+        cached_sha = cached.get("commit_sha", "")
+        cached_commit_date = cached.get("commit_date", "")
+        if not is_cache_fresh(cached_sha, cached_commit_date, owner, repo, branch):
+            return None
+        logger.info("Serving cached sources for %s/%s@%s", owner, repo, branch)
+        return jsonify({
+            "sources": cached["sources"],
+            "branch": branch,
+            "commit_sha": cached_sha,
+            "commit_date": cached_commit_date,
+            "fetched_at": cached.get("fetched_at", ""),
+            "cached": True,
+            "file_count": len(cached["sources"]),
+        })
+
     # Check cache (skip if force_refresh is requested)
     if not force_refresh:
-        cached = get_cached_sources(owner, repo, branch)
-        if cached:
-            cached_sha = cached.get("commit_sha", "")
-            cached_commit_date = cached.get("commit_date", "")
-            if is_cache_fresh(cached_sha, cached_commit_date, owner, repo, branch):
-                logger.info("Serving cached sources for %s/%s@%s", owner, repo, branch)
-                return jsonify({
-                    "sources": cached["sources"],
-                    "branch": branch,
-                    "commit_sha": cached_sha,
-                    "commit_date": cached_commit_date,
-                    "fetched_at": cached.get("fetched_at", ""),
-                    "cached": True,
-                    "file_count": len(cached["sources"]),
-                })
+        response = cached_response_if_fresh()
+        if response is not None:
+            return response
 
+    # One download per repo at a time (across server processes). A request that
+    # had to wait reads the cache the other download just wrote.
+    try:
+        with download_lock(owner, repo, branch) as waited:
+            response = cached_response_if_fresh() if waited else None
+            if response is None:
+                response = _download_and_cache(repo_url, owner, repo, branch)
+    except DownloadLockTimeout:
+        return jsonify({
+            "error": "This repository is still being downloaded by another request. Please try again in a minute.",
+        }), 503
+    return response
+
+
+def _download_and_cache(repo_url: str, owner: str, repo: str, branch: str):
     # Get current commit info (SHA + timestamp) first, so the download is of this exact commit
     commit_sha = "unknown"
     commit_date = ""
@@ -126,21 +150,30 @@ def get_sources():
         pass
 
     # Fetch fresh sources
+    failed_files: list[str] = []
     try:
-        sources = fetch_repo_sources(repo_url, branch=branch, max_chars=None, commit_sha=commit_sha)
+        sources = fetch_repo_sources(
+            repo_url, branch=branch, max_chars=None, commit_sha=commit_sha, failed_files=failed_files,
+        )
     except Exception as e:
         logger.error(
             "Failed to fetch sources for %s/%s@%s: %s", owner, repo, branch, e
         )
         return jsonify({"error": f"Failed to fetch sources: {e}"}), 502
 
-    # Save to cache
-    try:
-        save_sources_cache(owner, repo, branch, commit_sha, sources, commit_date=commit_date)
-    except Exception as e:
+    # Save to cache, unless the download is incomplete (the next request retries it)
+    if failed_files:
         logger.warning(
-            "Failed to save cache for %s/%s@%s: %s", owner, repo, branch, e
+            "Not caching %s/%s@%s: %d of %d files failed to download",
+            owner, repo, branch, len(failed_files), len(sources) + len(failed_files),
         )
+    else:
+        try:
+            save_sources_cache(owner, repo, branch, commit_sha, sources, commit_date=commit_date)
+        except Exception as e:
+            logger.warning(
+                "Failed to save cache for %s/%s@%s: %s", owner, repo, branch, e
+            )
 
     return jsonify({
         "sources": sources,

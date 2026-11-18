@@ -1,14 +1,85 @@
 """Server-side disk cache for fetched GitHub source files."""
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
+import tempfile
+import time
 from datetime import datetime, timezone
+
+try:
+    import fcntl  # Linux (the deployed server)
+except ImportError:  # pragma: no cover - Windows development
+    fcntl = None
+    import msvcrt
 
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "source_cache")
+
+# How long a request waits for another process's download of the same repo
+# (kept under gunicorn's 300 s worker timeout).
+DOWNLOAD_LOCK_WAIT_SEC = 240
+
+
+class DownloadLockTimeout(Exception):
+    pass
+
+
+@contextlib.contextmanager
+def download_lock(owner: str, repo: str, branch: str, wait_sec: float = DOWNLOAD_LOCK_WAIT_SEC):
+    """One download per repo/branch at a time, across all server processes.
+
+    Uses an OS file lock, so a killed worker releases it. Yields True if the
+    caller had to wait for another download (the cache may now be fresh).
+    """
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    f = open(_cache_path(owner, repo, branch) + ".lock", "a+")
+    deadline = time.monotonic() + wait_sec
+    waited = False
+    try:
+        while True:
+            try:
+                if fcntl:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise DownloadLockTimeout(f"{owner}/{repo}@{branch} is still downloading")
+                waited = True
+                time.sleep(0.25)
+        try:
+            yield waited
+        finally:
+            if fcntl:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            else:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+    finally:
+        f.close()
+
+
+def _write_atomic(path: str, write) -> None:
+    """Write via a temp file in the same folder, then rename: readers never see a partial file.
+
+    ``write`` receives the temp file's path.
+    """
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    os.close(fd)
+    try:
+        os.chmod(tmp, 0o644)  # mkstemp creates 0600; keep the permissions a plain open() gave
+        write(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
 
 
 def _cache_path(owner: str, repo: str, branch: str) -> str:
@@ -70,8 +141,11 @@ def save_sources_cache(
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "sources": sources,
     }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+    def write(tmp: str) -> None:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+
+    _write_atomic(path, write)
     logger.info(
         "Saved source cache for %s/%s@%s (%d files)",
         owner, repo, branch, len(sources),

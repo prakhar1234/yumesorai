@@ -405,6 +405,7 @@ def fetch_repo_sources(
     branch: str = "HEAD",
     max_chars: int | None = MAX_SOURCE_CHARS,
     commit_sha: str | None = None,
+    failed_files: list[str] | None = None,
 ) -> list[dict]:
     """Download COBOL source files from a GitHub repository.
 
@@ -421,6 +422,8 @@ def fetch_repo_sources(
             (for LLM prompt pipelines).
         commit_sha: The commit the branch resolved to, if the caller already
             knows it (the archive is downloaded for exactly this commit).
+        failed_files: If given, the paths that could not be downloaded are
+            appended to it (the result is then incomplete).
 
     Returns:
         A list of dicts, each with:
@@ -468,7 +471,8 @@ def fetch_repo_sources(
         raw_headers["Authorization"] = f"token {token}"
 
     sources: list[dict] = []
-    failed_files: list[str] = []
+    if failed_files is None:
+        failed_files = []
     total_chars = 0
 
     for f in files:
