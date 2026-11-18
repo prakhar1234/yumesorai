@@ -115,16 +115,7 @@ def get_sources():
                     "file_count": len(cached["sources"]),
                 })
 
-    # Fetch fresh sources
-    try:
-        sources = fetch_repo_sources(repo_url, branch=branch, max_chars=None)
-    except Exception as e:
-        logger.error(
-            "Failed to fetch sources for %s/%s@%s: %s", owner, repo, branch, e
-        )
-        return jsonify({"error": f"Failed to fetch sources: {e}"}), 502
-
-    # Get current commit info (SHA + timestamp)
+    # Get current commit info (SHA + timestamp) first, so the download is of this exact commit
     commit_sha = "unknown"
     commit_date = ""
     try:
@@ -133,6 +124,15 @@ def get_sources():
         commit_date = commit_info["date"]
     except Exception:
         pass
+
+    # Fetch fresh sources
+    try:
+        sources = fetch_repo_sources(repo_url, branch=branch, max_chars=None, commit_sha=commit_sha)
+    except Exception as e:
+        logger.error(
+            "Failed to fetch sources for %s/%s@%s: %s", owner, repo, branch, e
+        )
+        return jsonify({"error": f"Failed to fetch sources: {e}"}), 502
 
     # Save to cache
     try:

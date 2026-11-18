@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import tarfile
+import time
 from pathlib import PurePosixPath
 from urllib.parse import quote, urlparse
 
@@ -70,6 +72,87 @@ def _classify_extensionless(path: str) -> str | None:
 # Maximum total source size to send to the LLM (characters).
 # Keeps the prompt within reasonable token limits.
 MAX_SOURCE_CHARS = 300_000
+
+# One-archive download guards. Past either limit the archive is abandoned and
+# the per-file download is used instead (it only fetches the COBOL files).
+ARCHIVE_MAX_BYTES = int(os.environ.get("SOURCE_ARCHIVE_MAX_MB", "400")) * 1024 * 1024  # compressed, as downloaded
+ARCHIVE_MAX_KEPT_BYTES = int(os.environ.get("SOURCE_ARCHIVE_MAX_KEPT_MB", "1024")) * 1024 * 1024  # accepted files, unpacked
+
+# .gitattributes settings that make an archive's file content differ from the
+# raw file (git archive applies them; raw.githubusercontent.com does not).
+_CONTENT_CHANGING_ATTRS = ("eol=crlf", "ident", "export-subst", "working-tree-encoding=")
+
+
+class _ArchiveTooLarge(Exception):
+    pass
+
+
+class _CountingReader:
+    """File-like wrapper that enforces ARCHIVE_MAX_BYTES on a streamed body."""
+
+    def __init__(self, raw):
+        self._raw = raw
+        self.bytes_read = 0
+
+    def read(self, n=-1):
+        chunk = self._raw.read(n)
+        self.bytes_read += len(chunk)
+        if self.bytes_read > ARCHIVE_MAX_BYTES:
+            raise _ArchiveTooLarge(f"archive larger than {ARCHIVE_MAX_BYTES // (1024 * 1024)} MB")
+        return chunk
+
+
+def _attrs_change_content(text: str) -> bool:
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0].startswith("#"):
+            continue
+        for attr in parts[1:]:
+            if attr.startswith(_CONTENT_CHANGING_ATTRS) or (attr.startswith("filter=") and attr != "filter=lfs"):
+                return True
+    return False
+
+
+def _download_archive_files(owner: str, repo: str, commit_sha: str, wanted: set[str]) -> dict[str, str]:
+    """Download the repository tarball for one commit and return {path: text} for the wanted paths.
+
+    The archive is streamed and read in memory (never extracted to disk). Its top
+    folder ("owner-repo-sha/") is stripped so paths match the Git Trees listing.
+    Raises on any problem; the caller then falls back to the per-file download.
+    """
+    url = f"https://api.github.com/repos/{owner}/{repo}/tarball/{commit_sha}"
+    t0 = time.monotonic()
+    found: dict[str, str] = {}
+    kept = 0
+    with requests.get(url, headers=_github_headers(), stream=True, timeout=(15, 60)) as resp:
+        resp.raise_for_status()
+        if int(resp.headers.get("Content-Length") or 0) > ARCHIVE_MAX_BYTES:
+            raise _ArchiveTooLarge(f"archive is {resp.headers['Content-Length']} bytes")
+        reader = _CountingReader(resp.raw)
+        with tarfile.open(fileobj=reader, mode="r|*", encoding="utf-8") as tar:
+            for member in tar:
+                if not member.isfile():
+                    continue  # directories, symlinks, submodules: per-file download handles any we need
+                rel = member.name.split("/", 1)[1] if "/" in member.name else ""
+                is_attrs = PurePosixPath(rel).name == ".gitattributes"
+                if rel not in wanted and not is_attrs:
+                    continue
+                data = tar.extractfile(member).read()
+                if is_attrs:
+                    if _attrs_change_content(data.decode("utf-8", errors="replace")):
+                        raise ValueError(f"{rel} sets attributes that change file content in archives")
+                    if rel not in wanted:
+                        continue
+                kept += len(data)
+                if kept > ARCHIVE_MAX_KEPT_BYTES:
+                    raise _ArchiveTooLarge(f"accepted files exceed {ARCHIVE_MAX_KEPT_BYTES // (1024 * 1024)} MB")
+                # Same decoding as the raw download (served as text/plain; charset=utf-8)
+                found[rel] = data.decode("utf-8", errors="replace")
+    logger.info(
+        "Archive download %s/%s@%s: %d of %d files, %.1f MB compressed, %.1f s",
+        owner, repo, commit_sha[:12], len(found), len(wanted), reader.bytes_read / 1e6, time.monotonic() - t0,
+    )
+    return found
 
 
 def _parse_github_url(repo_url: str) -> tuple[str, str, str | None]:
@@ -321,11 +404,14 @@ def fetch_repo_sources(
     repo_url: str,
     branch: str = "HEAD",
     max_chars: int | None = MAX_SOURCE_CHARS,
+    commit_sha: str | None = None,
 ) -> list[dict]:
     """Download COBOL source files from a GitHub repository.
 
-    Fetches the file tree, then downloads the raw content for each
-    COBOL-relevant file.
+    Fetches the file tree, then the content of each COBOL-relevant file.
+    A full download (max_chars=None) takes the content from one tarball of
+    the branch's commit; any file the archive lacks, or any archive error,
+    falls back to the per-file raw download.
 
     Args:
         repo_url: A GitHub repository URL (e.g. "github.com/org/repo").
@@ -333,6 +419,8 @@ def fetch_repo_sources(
         max_chars: Maximum total characters to fetch. Set to None to
             fetch all files with no limit. Defaults to MAX_SOURCE_CHARS
             (for LLM prompt pipelines).
+        commit_sha: The commit the branch resolved to, if the caller already
+            knows it (the archive is downloaded for exactly this commit).
 
     Returns:
         A list of dicts, each with:
@@ -358,7 +446,20 @@ def fetch_repo_sources(
 
     logger.info("Downloading %d source files from %s/%s@%s", len(files), owner, repo, branch)
 
-    # 2. Download each file via raw.githubusercontent.com
+    # 2a. Full download: one archive of the resolved commit instead of one request per file
+    archive: dict[str, str] = {}
+    if max_chars is None:
+        try:
+            sha = commit_sha if commit_sha and commit_sha != "unknown" else get_latest_commit_sha(owner, repo, branch)
+            archive = _download_archive_files(owner, repo, sha, {f["path"] for f in files})
+        except Exception as e:
+            archive = {}
+            gh_logger.warning(
+                "Archive download failed, using per-file download | repo=%s/%s | branch=%s | type=%s | error=%s",
+                owner, repo, branch, type(e).__name__, e,
+            )
+
+    # 2b. Download each file via raw.githubusercontent.com
     #    This avoids the GitHub API rate limit entirely (no auth needed,
     #    no per-file API call).  Auth header is still sent for private repos.
     raw_headers = {}
@@ -377,6 +478,18 @@ def fetch_repo_sources(
                 max_chars, len(sources), len(files),
             )
             break
+
+        if f["path"] in archive:
+            raw = archive.pop(f["path"])
+            total_chars += len(raw)
+            sources.append({
+                "path": f["path"],
+                "name": f["name"],
+                "ext": f["ext"],
+                "type": f["type"],
+                "content": raw,
+            })
+            continue
 
         # raw.githubusercontent.com serves plain text, no base64 decoding needed
         encoded_path = quote(f["path"], safe="/")
