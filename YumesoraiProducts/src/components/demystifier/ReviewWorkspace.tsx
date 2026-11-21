@@ -477,6 +477,10 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     return map;
   }, [initialSources]);
   const [fileContents, setFileContents] = useState<Record<string, string>>(initialFileContents);
+  // The commit the workspace's code comes from; moves forward after "Fetch & Regenerate".
+  const [currentCommitSha, setCurrentCommitSha] = useState(commitSha);
+  // Code as last fetched from GitHub, so files saved in Edit mode can be told apart.
+  const fetchedContents = useRef<Record<string, string>>(initialFileContents);
 
   // Default to first file
   const firstFile = fileTree[0]?.children[0]?.path || '';
@@ -536,6 +540,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   // Freshness check state
   const [brdUpdateAvailable, setBrdUpdateAvailable] = useState(false);
   const [brdLatestCommitInfo, setBrdLatestCommitInfo] = useState<{ sha: string; date: string; message: string } | null>(null);
+  // "Fetch & Regenerate": fetching the latest code, and the outcome message if it did not regenerate
+  const [brdFetching, setBrdFetching] = useState(false);
+  const [brdFetchMessage, setBrdFetchMessage] = useState<{ kind: 'error' | 'info'; text: string } | null>(null);
 
   // Edit mode state
   const [editMode, setEditMode] = useState(false);
@@ -804,16 +811,17 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     }
   }, [repoUrl]);
 
-  const handleGenerateBrd = useCallback(async (filePath: string) => {
-    // Toggle off if already open for the same file
-    if (rightPanelMode === 'brd' && brdFilePath === filePath) {
-      setRightPanelMode('reviews');
-      setHighlightedLines(null);
-      setActiveLineRange(null);
-      return;
-    }
-
-    const programContent = fileContents[filePath];
+  /**
+   * Show the BRD for `filePath` (cached or newly generated). `regenerate` passes
+   * code and a commit that are not in state yet (just fetched) and skips the
+   * cached-BRD pre-check.
+   */
+  const generateBrd = useCallback(async (
+    filePath: string,
+    regenerate?: { content: string; commitSha: string },
+  ) => {
+    const programContent = regenerate?.content ?? fileContents[filePath];
+    const programCommit = regenerate?.commitSha ?? currentCommitSha;
     if (!programContent) return;
 
     // Switch to BRD panel and ensure the file is selected
@@ -827,17 +835,17 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     const requestId = ++brdRequestId.current;
     const isCurrent = () => brdRequestId.current === requestId;
     setBrdLoading(true);
-    setBrdLoadingStage('Checking for cached BRD...');
-    setBrdLoadingDetail('');
+    setBrdLoadingStage(regenerate ? 'Regenerating BRD from the latest code...' : 'Checking for cached BRD...');
+    setBrdLoadingDetail(regenerate ? 'Sections appear here as each one is ready' : '');
     setRightPanelMode('brd');
     setHighlightedLines(null);
     setActiveLineRange(null);
 
     try {
-      // Pre-check: does a cached BRD exist for this file?
+      // Pre-check: does a cached BRD exist for this file? (Not when regenerating.)
       let hasCachedBrd = false;
       let cachedGeneratedAt = '';
-      try {
+      if (!regenerate) try {
         const checkResp = await fetch('/api/demystifier/program-brd/check-freshness', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -852,7 +860,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         // Pre-check failure is non-fatal
       }
 
-      if (hasCachedBrd) {
+      if (regenerate) {
+        // Stage message already set above
+      } else if (hasCachedBrd) {
         const genDate = cachedGeneratedAt
           ? new Date(cachedGeneratedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
             + ', ' + new Date(cachedGeneratedAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
@@ -873,7 +883,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         program_content: programContent,
         file_path: filePath,
         repo_url: repoUrl,
-        commit_sha: commitSha,
+        commit_sha: programCommit,
         branch,
         ...(testingMode && { testing_mode: true }),
       }, progress => {
@@ -931,7 +941,19 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         setBrdProgress(null);
       }
     }
-  }, [repoUrl, commitSha, branch, rightPanelMode, brdFilePath, fileContents]);
+  }, [repoUrl, currentCommitSha, branch, fileContents]);
+
+  // BRD button: opens the BRD, or closes the panel if this file's BRD is already open
+  const handleGenerateBrd = useCallback(async (filePath: string) => {
+    if (rightPanelMode === 'brd' && brdFilePath === filePath) {
+      setRightPanelMode('reviews');
+      setHighlightedLines(null);
+      setActiveLineRange(null);
+      return;
+    }
+    setBrdFetchMessage(null);
+    await generateBrd(filePath);
+  }, [rightPanelMode, brdFilePath, generateBrd]);
 
   // Close BRD panel and return to reviews
   const handleCloseBrdPanel = useCallback(() => {
@@ -945,18 +967,54 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setBrdModalOpen(true);
   }, []);
 
-  // Handle "Fetch & Regenerate" — re-triggers BRD generation which will miss cache
-  const handleFetchAndRegenerate = useCallback(() => {
-    setBrdUpdateAvailable(false);
-    setBrdLatestCommitInfo(null);
-    if (brdFilePath) {
-      // Reset BRD state so it regenerates
-      setBrdData(null);
-      setBrdCached(false);
-      setBrdGeneratedAt('');
-      handleGenerateBrd(brdFilePath);
+  // "Fetch & Regenerate": fetch the latest code from GitHub, move the workspace
+  // to it, then regenerate this program's BRD from it. The current BRD stays
+  // visible until the new one starts; on failure it stays and the banner remains.
+  const handleFetchAndRegenerate = useCallback(async () => {
+    const filePath = brdFilePath;
+    if (!filePath || brdFetching) return;
+    setBrdFetching(true);
+    setBrdFetchMessage(null);
+    try {
+      const resp = await postJson('/api/demystifier/sources', { repo_url: repoUrl, branch });
+      if (!resp.ok) throw await responseError(resp, 'Could not fetch the latest code');
+      const data = await resp.json();
+      const sources: { path: string; content: string }[] = data.sources || [];
+      const latestCommit: string = data.commit_sha || '';
+      if (sources.length === 0 || !latestCommit || latestCommit === 'unknown') {
+        throw new Error('GitHub did not return the latest code. Please try again.');
+      }
+
+      if (latestCommit === currentCommitSha) {
+        // Nothing newer on GitHub: keep the current BRD, spend nothing.
+        setBrdUpdateAvailable(false);
+        setBrdLatestCommitInfo(null);
+        setBrdFetchMessage({ kind: 'info', text: 'Already up to date: GitHub has no newer code for this repository.' });
+        return;
+      }
+
+      // Take GitHub's version of every file, except files saved in Edit mode.
+      const merged = { ...fileContents };
+      for (const src of sources) {
+        const savedEdit = src.path in fileContents && fileContents[src.path] !== fetchedContents.current[src.path];
+        if (!savedEdit) merged[src.path] = src.content;
+        fetchedContents.current[src.path] = src.content;
+      }
+      const content = merged[filePath];
+      if (!content) throw new Error(`${filePath} is no longer in the repository.`);
+
+      setFileContents(merged);
+      setCurrentCommitSha(latestCommit);
+      setBrdUpdateAvailable(false);
+      setBrdLatestCommitInfo(null);
+      setBrdFetching(false);
+      await generateBrd(filePath, { content, commitSha: latestCommit });
+    } catch (e) {
+      setBrdFetchMessage({ kind: 'error', text: e instanceof Error ? e.message : 'Could not fetch the latest code' });
+    } finally {
+      setBrdFetching(false);
     }
-  }, [brdFilePath, handleGenerateBrd]);
+  }, [brdFilePath, brdFetching, repoUrl, branch, currentCommitSha, fileContents, generateBrd]);
 
   // Handle saving edited code
   const handleSaveCode = useCallback(async () => {
@@ -972,7 +1030,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           branch,
           file_path: selectedFile,
           content: editedContent[selectedFile],
-          commit_sha: commitSha,
+          commit_sha: currentCommitSha,
         }),
       });
 
@@ -991,7 +1049,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     } finally {
       setSaving(false);
     }
-  }, [selectedFile, editedContent, repoUrl, branch, commitSha]);
+  }, [selectedFile, editedContent, repoUrl, branch, currentCommitSha]);
 
   // Handle discarding edits
   const handleDiscardEdits = useCallback(() => {
@@ -1634,13 +1692,30 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                     </p>
                     <button
                       onClick={handleFetchAndRegenerate}
-                      className="mt-1.5 text-[9px] text-[#d29922] hover:text-[#e6b84d] border border-[#d2992240] hover:border-[#d2992260] px-2 py-0.5 rounded transition-colors"
+                      disabled={brdFetching}
+                      className="mt-1.5 inline-flex items-center gap-1.5 text-[9px] text-[#d29922] hover:text-[#e6b84d] border border-[#d2992240] hover:border-[#d2992260] px-2 py-0.5 rounded transition-colors disabled:opacity-70 disabled:cursor-wait"
                       style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                     >
-                      Fetch &amp; Regenerate
+                      {brdFetching && (
+                        <span className="inline-block w-2.5 h-2.5 border border-[#d29922] border-t-transparent rounded-full animate-spin" />
+                      )}
+                      {brdFetching ? 'Fetching latest code from GitHub...' : 'Fetch & Regenerate'}
                     </button>
                   </div>
                 </div>
+              </div>
+            )}
+            {brdFetchMessage && !brdLoading && (
+              <div
+                className={`px-3 py-1.5 border-b ${brdFetchMessage.kind === 'error' ? 'bg-[#ef444410] border-[#ef444430]' : 'bg-[#45c4b010] border-[#45c4b030]'}`}
+                role={brdFetchMessage.kind === 'error' ? 'alert' : 'status'}
+              >
+                <p
+                  className={`text-[9px] leading-relaxed ${brdFetchMessage.kind === 'error' ? 'text-[#ef9a9a]' : 'text-[#45c4b0]'}`}
+                  style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                >
+                  {brdFetchMessage.kind === 'error' ? `Fetch & Regenerate failed: ${brdFetchMessage.text}` : brdFetchMessage.text}
+                </p>
               </div>
             )}
             <BrdCrossRefPanel
