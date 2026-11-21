@@ -776,7 +776,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       setLoading(false);
       clearStreamingText();
     }
-  }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents]);
+  }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents, testingMode, clearStreamingText, showStreamingText]);
 
   const handleRegenerate = useCallback(async (oldReview: ReviewEntry) => {
     setLoading(true);
@@ -809,7 +809,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       setLoading(false);
       clearStreamingText();
     }
-  }, [repoUrl]);
+  }, [repoUrl, testingMode, clearStreamingText, showStreamingText]);
 
   /**
    * Show the BRD for `filePath` (cached or newly generated). `regenerate` passes
@@ -941,7 +941,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         setBrdProgress(null);
       }
     }
-  }, [repoUrl, currentCommitSha, branch, fileContents]);
+  }, [repoUrl, currentCommitSha, branch, fileContents, testingMode]);
 
   // BRD button: opens the BRD, or closes the panel if this file's BRD is already open
   const handleGenerateBrd = useCallback(async (filePath: string) => {
