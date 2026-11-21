@@ -3,7 +3,7 @@
 import { useState, useCallback, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { TopBar } from './TopBar';
-import { FluxConnectView } from './FluxConnectView';
+import { FluxConnectView, type ConnectFeature } from './FluxConnectView';
 import { ReviewWorkspace } from './ReviewWorkspace';
 
 interface SourceFile {
@@ -20,6 +20,15 @@ interface SourcesResult {
   commit_sha: string;
   commit_date: string;
 }
+
+const CONNECT_SUBTITLE =
+  'Connect a COBOL repository to get plain-English business summaries of any code you select';
+
+const CONNECT_FEATURES: ConnectFeature[] = [
+  { title: 'Business Reviews', desc: 'Select any COBOL code and get a plain-English summary of its business logic', icon: '▤' },
+  { title: 'BRD Generation', desc: 'Generate a full Business Requirements Document for a program, section by section', icon: '◈' },
+  { title: 'Traceable References', desc: 'Every statement links back to the exact source lines it came from', icon: '⇄' },
+];
 
 export function BusinessReviewClient() {
   const router = useRouter();
@@ -55,7 +64,12 @@ export function BusinessReviewClient() {
         onProductChange={handleProductChange}
       />
       {view === 'connect' ? (
-        <FluxConnectView onConnect={handleConnect} />
+        <FluxConnectView
+          onConnect={handleConnect}
+          title="Business Review"
+          subtitle={CONNECT_SUBTITLE}
+          features={CONNECT_FEATURES}
+        />
       ) : (
         <ReviewWorkspace
           repoUrl={repoUrl}

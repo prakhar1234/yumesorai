@@ -28,11 +28,28 @@ interface SourcesResult {
   commit_date: string;
 }
 
-interface FluxConnectViewProps {
-  onConnect: (url: string, branch: string, result: SourcesResult) => void;
+export interface ConnectFeature {
+  title: string;
+  desc: string;
+  icon: string;
 }
 
-export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
+interface FluxConnectViewProps {
+  onConnect: (url: string, branch: string, result: SourcesResult) => void;
+  /** Heading above the repository input. Defaults to Code Flux's. */
+  title?: string;
+  /** Line under the heading. Defaults to Code Flux's. */
+  subtitle?: string;
+  /** Feature cards under the input. Defaults to Code Flux's. */
+  features?: ConnectFeature[];
+}
+
+export function FluxConnectView({
+  onConnect,
+  title = 'Code Flux',
+  subtitle = 'Connect a COBOL repository to start making governed changes with impact preview',
+  features = FEATURES,
+}: FluxConnectViewProps) {
   const [repoInput, setRepoInput] = useState('');
   const [selectedBranch, setSelectedBranch] = useState('');
   const [branches, setBranches] = useState<BranchInfo[]>([]);
@@ -223,10 +240,10 @@ export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
             className="text-3xl font-bold text-[#e6edf7] mb-3"
             style={{ fontFamily: "'IBM Plex Mono', monospace" }}
           >
-            Code Flux
+            {title}
           </h1>
           <p className="text-sm text-[#7a869a]">
-            Connect a COBOL repository to start making governed changes with impact preview
+            {subtitle}
           </p>
         </div>
 
@@ -368,7 +385,7 @@ export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
         {/* Features */}
         {!connecting && (
           <div className="grid gap-3">
-            {FEATURES.map(f => (
+            {features.map(f => (
               <div key={f.title} className="flex items-start gap-4 px-5 py-4 bg-[#0c1018] border border-[#1e2736] rounded-lg">
                 <span className="text-lg mt-0.5">{f.icon}</span>
                 <div>
