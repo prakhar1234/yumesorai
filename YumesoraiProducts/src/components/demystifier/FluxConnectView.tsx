@@ -8,6 +8,20 @@ const FEATURES = [
   { title: 'Approval Workflow', desc: 'Built-in Draft, Review, and Approval flow for governed change management', icon: '⇌' },
 ];
 
+/** True when the input looks like a GitHub repository: "owner/repo", optionally with https://github.com/ or .git. */
+function looksLikeRepo(input: string): boolean {
+  const stripped = input.trim().replace(/^https?:\/\//, '').replace(/^(www\.)?github\.com\//, '');
+  return stripped.split('/').filter(Boolean).length >= 2;
+}
+
+/** The repository as the server reads it: a bare "owner/repo" gets "github.com/" in front. */
+function normalizeRepoUrl(input: string): string {
+  const url = input.trim();
+  if (/^https?:\/\//i.test(url)) return url;
+  // A first part with a dot is a host (github.com, www.github.com); GitHub owners have no dots.
+  return url.split('/')[0].includes('.') ? url : `github.com/${url}`;
+}
+
 interface BranchInfo {
   name: string;
   default: boolean;
@@ -60,11 +74,9 @@ export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
 
   // Fetch branches when repo URL looks valid (debounced)
   useEffect(() => {
-    const url = repoInput.trim();
-    // Basic check: needs at least "something/something"
-    const stripped = url.replace(/^https?:\/\//, '').replace(/^github\.com\//, '');
-    const parts = stripped.split('/').filter(Boolean);
-    if (parts.length < 2) {
+    const url = normalizeRepoUrl(repoInput);
+    // Only look up branches once the input looks like "owner/repo"
+    if (!looksLikeRepo(url)) {
       setBranches([]);
       setSelectedBranch('');
       setBranchError(null);
@@ -115,8 +127,12 @@ export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
     return () => clearTimeout(timer);
   }, [repoInput]);
 
+  const repoValid = looksLikeRepo(repoInput);
+
   const connect = useCallback(async () => {
-    const url = repoInput || 'github.com/legacy-bank/core-cobol';
+    // Only connect to a repository the user typed (no made-up default).
+    if (!looksLikeRepo(repoInput)) return;
+    const url = normalizeRepoUrl(repoInput);
     const branch = selectedBranch || 'main';
 
     // Abort any previous in-flight request
@@ -240,7 +256,7 @@ export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
             disabled={connecting}
             className="flex-1 px-4 py-3 bg-[#111823] border border-[#232c3c] rounded-lg text-sm text-[#dbe4f0] placeholder-[#4a5568] focus:outline-none focus:border-[#3b82f6] disabled:opacity-50"
             style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-            onKeyDown={e => e.key === 'Enter' && !connecting && connect()}
+            onKeyDown={e => e.key === 'Enter' && !connecting && repoValid && connect()}
           />
 
           {/* Branch dropdown */}
@@ -312,13 +328,24 @@ export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
 
           <button
             onClick={connect}
-            disabled={connecting}
-            className="px-6 py-3 bg-[#45c4b0] hover:bg-[#3aad9c] text-[#0a0e14] font-semibold text-sm rounded-lg transition-colors disabled:opacity-50"
+            disabled={connecting || !repoValid}
+            title={repoValid ? undefined : 'Enter a GitHub repository first'}
+            className="px-6 py-3 bg-[#45c4b0] hover:bg-[#3aad9c] text-[#0a0e14] font-semibold text-sm rounded-lg transition-colors disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-[#45c4b0]"
             style={{ fontFamily: "'IBM Plex Mono', monospace" }}
           >
             {connecting ? 'Connecting...' : 'Connect'}
           </button>
         </div>
+
+        {/* Not a repository yet */}
+        {repoInput.trim() && !repoValid && !connecting && (
+          <p
+            className="text-[10px] text-[#7a869a] mb-4 -mt-4"
+            style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+          >
+            Enter a GitHub repository, e.g. <span className="text-[#9fb0c6]">github.com/org/repo</span>
+          </p>
+        )}
 
         {/* Branch fetch error hint */}
         {branchError && !connecting && (
