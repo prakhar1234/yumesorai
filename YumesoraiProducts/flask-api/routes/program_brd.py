@@ -186,7 +186,7 @@ def program_brd():
 
 @program_brd_bp.route("/api/program-brd/check-freshness", methods=["POST"])
 def check_freshness():
-    """Check if a cached BRD is stale compared to GitHub's latest commit.
+    """Check if a cached BRD is stale because its program changed on GitHub.
 
     Expects JSON body:
         repo_url (str): The repository URL.
@@ -215,7 +215,7 @@ def check_freshness():
     _, program_id = _extract_program_id(file_path)
 
     try:
-        result = check_brd_freshness(owner, repo, branch, program_id)
+        result = check_brd_freshness(owner, repo, branch, program_id, file_path=file_path)
         return jsonify(result)
     except Exception as e:
         logger.error("Freshness check error: %s", e, exc_info=True)
