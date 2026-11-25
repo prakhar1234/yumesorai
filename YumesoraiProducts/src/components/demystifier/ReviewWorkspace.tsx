@@ -1,6 +1,7 @@
 'use client';
 
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import { renderReviewMarkdown, reviewMarkdownToPlainText } from './reviewMarkdown';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { readSSE } from './sse';
@@ -223,8 +224,8 @@ function StreamingText({ text, className }: { text: string; className: string })
     if (el) el.scrollTop = el.scrollHeight;
   }, [text]);
   return (
-    <div ref={ref} className={`whitespace-pre-wrap break-words overflow-y-auto ${className}`} aria-busy="true">
-      {text}
+    <div ref={ref} className={`break-words overflow-y-auto ${className}`} aria-busy="true">
+      {renderReviewMarkdown(text)}
       <span className="inline-block w-1.5 h-3 ml-0.5 align-middle bg-[#45c4b0] animate-pulse" />
     </div>
   );
@@ -333,7 +334,7 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, regener
       review.snippet,
       ``,
       `--- Business Logic ---`,
-      review.summary,
+      reviewMarkdownToPlainText(review.summary),
     ].join('\n');
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -433,8 +434,11 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, regener
             </div>
           )
         ) : (
-          <div className={`text-[11px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap ${expanded ? '' : 'line-clamp-4'}`}>
-            {renderSummaryWithRefs(review.summary, onHighlightLines)}
+          <div className={`relative text-[11px] text-[#dbe4f0] leading-relaxed break-words ${expanded ? '' : 'max-h-[4.75rem] overflow-hidden'}`}>
+            {renderReviewMarkdown(review.summary, (t, k) => <span key={k}>{renderSummaryWithRefs(t, onHighlightLines)}</span>)}
+            {!expanded && review.summary.length > 200 && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-[#0a0e14] to-transparent" />
+            )}
           </div>
         )}
       </div>
@@ -1780,14 +1784,18 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                       </div>
                     )
                   ) : (
-                    <div className="text-[10px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap max-h-24 overflow-y-auto">
-                      {renderSummaryWithRefs(review.summary, (start, end) => {
-                        setHighlightedLines({ start, end });
-                        requestAnimationFrame(() => {
-                          const el = lineRefs.current.get(start);
-                          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                        });
-                      })}
+                    <div className="text-[10px] text-[#dbe4f0] leading-relaxed break-words max-h-24 overflow-y-auto">
+                      {renderReviewMarkdown(review.summary, (t, k) => (
+                        <span key={k}>
+                          {renderSummaryWithRefs(t, (start, end) => {
+                            setHighlightedLines({ start, end });
+                            requestAnimationFrame(() => {
+                              const el = lineRefs.current.get(start);
+                              if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            });
+                          })}
+                        </span>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -2022,7 +2030,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                       r.snippet,
                       ``,
                       `--- Business Logic ---`,
-                      r.summary,
+                      reviewMarkdownToPlainText(r.summary),
                       ``,
                       `${'='.repeat(60)}`,
                       ``,
