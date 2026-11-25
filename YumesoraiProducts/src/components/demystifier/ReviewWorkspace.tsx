@@ -243,47 +243,86 @@ const BRD_SECTION_LABELS: Record<string, string> = {
 
 // ---------------------------------------------------------------------------
 // Parse summary text for line references and render as clickable chips
-// Matches patterns like: PARAGRAPH-NAME:123-456, lines 10-20, line 42
+// Matches patterns like: 1000-READ-ACCOUNT:123-456, MAIN-PARA:42, lines 10-20, line 42
 // ---------------------------------------------------------------------------
+
+/** What a review's line references are checked against: the file it was made from. */
+interface RefContext {
+  lines: string[];
+  /** Paragraph and section names declared in the file (upper case). */
+  labels: Set<string>;
+}
+
+/** Paragraph/section labels: a name ending in '.' in Area A (fixed format) or at column 1 (free format). */
+function buildRefContext(content: string): RefContext {
+  const lines = content.split('\n');
+  const labels = new Set<string>();
+  const label = /^([A-Z0-9][A-Z0-9-]*)(?:\s+SECTION)?\s*\.\s*$/i;
+  for (const line of lines) {
+    if (line.length > 6 && (line[6] === '*' || line[6] === '/')) continue; // comment line
+    const fixed = line.length > 7 ? /^ {0,3}(\S.*)$/.exec(line.slice(7).trimEnd()) : null;
+    const m = (/^\S/.test(line) && label.exec(line.trimEnd())) || (fixed && label.exec(fixed[1]));
+    if (m && /[A-Z]/i.test(m[1])) labels.add(m[1].toUpperCase());
+  }
+  return { lines, labels };
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * A reference is linked only when its lines exist in the reviewed file and, for NAME:lines,
+ * NAME is a paragraph/section of that file or appears on those lines. Without the file
+ * (not loaded) only the line numbers' form is checked.
+ */
+function isRealRef(name: string | null, start: number, end: number, ctx: RefContext | undefined): boolean {
+  if (start < 1 || end < start) return false;
+  if (!ctx) return true;
+  if (end > ctx.lines.length) return false;
+  if (!name) return true;
+  if (ctx.labels.has(name.toUpperCase())) return true;
+  const word = new RegExp(`(^|[^A-Za-z0-9_-])${escapeRegExp(name)}(?![A-Za-z0-9_-])`, 'i');
+  for (let n = start; n <= Math.min(end, start + 500); n++) {
+    if (word.test(ctx.lines[n - 1])) return true;
+  }
+  return false;
+}
+
+// NAME:start[-end] (names may start with digits; a letter is checked below) | line N / lines N-M
+// as whole words. Group 1 is the character before the reference (kept as text).
+const REF_PATTERN = /(^|[^A-Za-z0-9_-])(?:([A-Za-z0-9][A-Za-z0-9_-]*):(\d+)(?:\s*[-–]\s*(\d+))?(?![\d:])|(lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?)(?!\d))/gi;
+
 function renderSummaryWithRefs(
   text: string,
   onNavigate: ((start: number, end: number) => void) | undefined,
+  refContext?: RefContext,
 ): JSX.Element {
   if (!onNavigate) return <>{text}</>;
 
-  // Match: WORD:digits-digits, WORD:digits, lines digits-digits, line digits
-  // Also handles en-dash (–) and parenthesized forms like (lines 42-43)
-  const refPattern = /([A-Z][A-Z0-9_-]{2,}):(\d+)(?:\s*[-–]\s*(\d+))?|(?:lines?\s+)(\d+)(?:\s*[-–]\s*(\d+))?/gi;
-
+  const refPattern = new RegExp(REF_PATTERN.source, 'gi');
   const parts: JSX.Element[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
   while ((match = refPattern.exec(text)) !== null) {
-    // Add text before this match
-    if (match.index > lastIndex) {
-      parts.push(<span key={`t${lastIndex}`}>{text.slice(lastIndex, match.index)}</span>);
-    }
+    const refIndex = match.index + match[1].length;
+    const name = match[2] ?? null;
+    if (name !== null && !/[A-Za-z]/.test(name)) continue; // e.g. a time like 10:30
+    const startLine = parseInt(name !== null ? match[3] : match[6], 10);
+    const endText = name !== null ? match[4] : match[7];
+    const endLine = endText ? parseInt(endText, 10) : startLine;
+    if (!isRealRef(name, startLine, endLine, refContext)) continue;
+    const label = text.slice(refIndex, match.index + match[0].length);
 
-    let startLine: number;
-    let endLine: number;
-    let label: string;
-
-    if (match[1]) {
-      // PARAGRAPH:start-end format
-      startLine = parseInt(match[2], 10);
-      endLine = match[3] ? parseInt(match[3], 10) : startLine;
-      label = `${match[1]}:${match[2]}${match[3] ? `-${match[3]}` : ''}`;
-    } else {
-      // "lines X-Y" or "line X" format
-      startLine = parseInt(match[4], 10);
-      endLine = match[5] ? parseInt(match[5], 10) : startLine;
-      label = match[0];
+    // Add text before this reference
+    if (refIndex > lastIndex) {
+      parts.push(<span key={`t${lastIndex}`}>{text.slice(lastIndex, refIndex)}</span>);
     }
 
     parts.push(
       <button
-        key={`r${match.index}`}
+        key={`r${refIndex}`}
         onClick={() => onNavigate(startLine, endLine)}
         className="inline-flex items-center text-[10px] rounded px-1 py-0.5 mx-0.5 transition-colors"
         style={{
@@ -312,10 +351,12 @@ function renderSummaryWithRefs(
 // ---------------------------------------------------------------------------
 // Review Card (expandable + downloadable)
 // ---------------------------------------------------------------------------
-function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, regenerating = false, liveText = '' }: {
+function ReviewCard({ review, onDismiss, onHighlightLines, refContext, onRegenerate, regenerating = false, liveText = '' }: {
   review: ReviewEntry;
   onDismiss?: (id: number) => void;
   onHighlightLines?: (startLine: number, endLine: number) => void;
+  /** The reviewed file, to link only real line references. */
+  refContext?: RefContext;
   onRegenerate?: (review: ReviewEntry) => void;
   /** This review is being regenerated; further clicks are ignored. */
   regenerating?: boolean;
@@ -435,7 +476,7 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, regener
           )
         ) : (
           <div className={`relative text-[11px] text-[#dbe4f0] leading-relaxed break-words ${expanded ? '' : 'max-h-[4.75rem] overflow-hidden'}`}>
-            {renderReviewMarkdown(review.summary, (t, k) => <span key={k}>{renderSummaryWithRefs(t, onHighlightLines)}</span>)}
+            {renderReviewMarkdown(review.summary, (t, k) => <span key={k}>{renderSummaryWithRefs(t, onHighlightLines, refContext)}</span>)}
             {!expanded && review.summary.length > 200 && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-[#0a0e14] to-transparent" />
             )}
@@ -789,6 +830,26 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [searchOpen]);
 
+  // Go to lines in a file (review and BRD links): switch to that file without
+  // clearing the highlight, then scroll once its lines have rendered.
+  const [pendingScroll, setPendingScroll] = useState<{ file: string; line: number } | null>(null);
+  const goToLines = useCallback((filePath: string, start: number, end: number) => {
+    const file = filePath || selectedFile;
+    if (file !== selectedFile) {
+      brdNavSwitchRef.current = true;
+      setSelectedFile(file);
+    }
+    setHighlightedLines({ start, end });
+    setPendingScroll({ file, line: start });
+  }, [selectedFile]);
+
+  useEffect(() => {
+    if (!pendingScroll || pendingScroll.file !== selectedFile) return;
+    const el = lineRefs.current.get(pendingScroll.line);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setPendingScroll(null);
+  }, [pendingScroll, selectedFile]);
+
   // Navigate to lines from a BRD cross-reference chip
   const handleNavigateToLines = useCallback((linesStr: string) => {
     const match = linesStr.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
@@ -796,24 +857,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     const start = parseInt(match[1], 10);
     const end = match[2] ? parseInt(match[2], 10) : start;
 
-    // Switch to the BRD's file if viewing a different one
-    if (brdFilePath && selectedFile !== brdFilePath) {
-      brdNavSwitchRef.current = true;
-      setSelectedFile(brdFilePath);
-    }
-
-    setHighlightedLines({ start, end });
+    // In the BRD's file (switching to it if viewing a different one)
+    goToLines(brdFilePath ?? '', start, end);
     setActiveLineRange(linesStr);
-
-    // Scroll to the start line (use double-rAF to allow file switch render)
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const el = lineRefs.current.get(start);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      });
-    });
 
     // Auto-clear after 8 seconds
     const timerId = setTimeout(() => {
@@ -828,7 +874,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     }, 8000);
 
     return () => clearTimeout(timerId);
-  }, [brdFilePath, selectedFile]);
+  }, [brdFilePath, goToLines]);
 
   // Clear highlights and exit edit mode when selected file changes
   // (skip clear if the switch was triggered by a BRD line-reference click)
@@ -1269,6 +1315,18 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const isEdited = (path: string) =>
     path in fetchedContents.current && fileContents[path] !== undefined && fileContents[path] !== fetchedContents.current[path];
   const selectedFileEdited = isEdited(selectedFile);
+
+  // Built once per file version, for checking review line references
+  const refContexts = useRef(new Map<string, { text: string; ctx: RefContext }>());
+  const refContextFor = useCallback((filePath: string): RefContext | undefined => {
+    const text = fileContents[filePath];
+    if (text === undefined) return undefined;
+    const cached = refContexts.current.get(filePath);
+    if (cached && cached.text === text) return cached.ctx;
+    const ctx = buildRefContext(text);
+    refContexts.current.set(filePath, { text, ctx });
+    return ctx;
+  }, [fileContents]);
 
   const content = fileContents[selectedFile] || '      * File content not available';
   const lines = content.split('\n');
@@ -1787,13 +1845,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                     <div className="text-[10px] text-[#dbe4f0] leading-relaxed break-words max-h-24 overflow-y-auto">
                       {renderReviewMarkdown(review.summary, (t, k) => (
                         <span key={k}>
-                          {renderSummaryWithRefs(t, (start, end) => {
-                            setHighlightedLines({ start, end });
-                            requestAnimationFrame(() => {
-                              const el = lineRefs.current.get(start);
-                              if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                            });
-                          })}
+                          {renderSummaryWithRefs(t, (start, end) => goToLines(review.filePath, start, end), refContextFor(review.filePath))}
                         </span>
                       ))}
                     </div>
@@ -2103,16 +2155,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 onRegenerate={handleRegenerate}
                 regenerating={review.id in regenerating}
                 liveText={regenerating[review.id] ?? ''}
-                onHighlightLines={(start, end) => {
-                  if (review.filePath !== selectedFile) {
-                    setSelectedFile(review.filePath);
-                  }
-                  setHighlightedLines({ start, end });
-                  requestAnimationFrame(() => {
-                    const el = lineRefs.current.get(start);
-                    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  });
-                }}
+                onHighlightLines={(start, end) => goToLines(review.filePath, start, end)}
+                refContext={refContextFor(review.filePath)}
               />
             ))}
 
