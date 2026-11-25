@@ -86,6 +86,8 @@ interface BrdResponse {
   cached?: boolean;
   generated_at?: string;
   failed_sections?: Record<string, string>;
+  /** True when the BRD describes code edited in this session, not GitHub's. */
+  from_edits?: boolean;
 }
 
 interface BrdProgress {
@@ -506,6 +508,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [brdData, setBrdData] = useState<BrdData | null>(null);
   const [brdFilePath, setBrdFilePath] = useState('');
   const [brdCached, setBrdCached] = useState(false);
+  const [brdFromEdits, setBrdFromEdits] = useState(false);
 
   const [brdGeneratedAt, setBrdGeneratedAt] = useState<string>('');
   // Progress while BRD sections stream in, and sections that could not be generated
@@ -547,7 +550,6 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   // Edit mode state
   const [editMode, setEditMode] = useState(false);
   const [editedContent, setEditedContent] = useState<Record<string, string>>({});
-  const [saving, setSaving] = useState(false);
   const [saveConfirmation, setSaveConfirmation] = useState(false);
 
   // Search state
@@ -823,6 +825,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     const programContent = regenerate?.content ?? fileContents[filePath];
     const programCommit = regenerate?.commitSha ?? currentCommitSha;
     if (!programContent) return;
+    // Edited in this session (differs from the code last fetched from GitHub)?
+    const edited = filePath in fetchedContents.current && programContent !== fetchedContents.current[filePath];
 
     // Switch to BRD panel and ensure the file is selected
     setSelectedFile(filePath);
@@ -830,6 +834,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setBrdData(null);
     setBrdError(null);
     setBrdCached(false);
+    setBrdFromEdits(false);
     setBrdProgress(null);
     setBrdFailedSections([]);
     const requestId = ++brdRequestId.current;
@@ -849,7 +854,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         const checkResp = await fetch('/api/demystifier/program-brd/check-freshness', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath }),
+          body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath, program_content: programContent }),
         });
         if (checkResp.ok) {
           const checkData = await checkResp.json();
@@ -885,6 +890,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         repo_url: repoUrl,
         commit_sha: programCommit,
         branch,
+        edited,
         ...(testingMode && { testing_mode: true }),
       }, progress => {
         if (!isCurrent()) return;
@@ -906,16 +912,17 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         setBrdFailedSections(Object.keys(data.failed_sections ?? {}));
         setBrdData(data.brd);
         setBrdCached(data.cached ?? false);
+        setBrdFromEdits(data.from_edits ?? edited);
         setBrdGeneratedAt(data.generated_at ?? '');
         setBrdUpdateAvailable(false);
         setBrdLatestCommitInfo(null);
 
-        // Auto-check freshness when serving from cache
-        if (data.cached) {
+        // Auto-check freshness when serving GitHub's code from cache
+        if (data.cached && !(data.from_edits ?? edited)) {
           fetch('/api/demystifier/program-brd/check-freshness', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath }),
+            body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath, program_content: programContent }),
           })
             .then(r => r.ok ? r.json() : null)
             .then(freshness => {
@@ -1016,40 +1023,28 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     }
   }, [brdFilePath, brdFetching, repoUrl, branch, currentCommitSha, fileContents, generateBrd]);
 
-  // Handle saving edited code
-  const handleSaveCode = useCallback(async () => {
-    if (!selectedFile || !editedContent[selectedFile]) return;
+  // Apply edits to this session only. Nothing is stored on the server: edits
+  // there were shared by every user and never read back, and BRDs of edited
+  // code are cached separately (by content), so they can't pass as GitHub's.
+  const handleSaveCode = useCallback(() => {
+    if (!selectedFile || editedContent[selectedFile] === undefined) return;
+    setFileContents(prev => ({ ...prev, [selectedFile]: editedContent[selectedFile] }));
+    setEditMode(false);
+    setSaveConfirmation(true);
+    setTimeout(() => setSaveConfirmation(false), 3000);
+  }, [selectedFile, editedContent]);
 
-    setSaving(true);
-    try {
-      const resp = await fetch('/api/demystifier/program-brd/save-code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          repo_url: repoUrl,
-          branch,
-          file_path: selectedFile,
-          content: editedContent[selectedFile],
-          commit_sha: currentCommitSha,
-        }),
-      });
-
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: 'Save failed' }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
-      }
-
-      // Update local file contents with the edited version
-      setFileContents(prev => ({ ...prev, [selectedFile]: editedContent[selectedFile] }));
-      setEditMode(false);
-      setSaveConfirmation(true);
-      setTimeout(() => setSaveConfirmation(false), 3000);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Save failed');
-    } finally {
-      setSaving(false);
-    }
-  }, [selectedFile, editedContent, repoUrl, branch, currentCommitSha]);
+  // Put the GitHub version of the open file back (drops applied edits)
+  const handleRevertToGithub = useCallback(() => {
+    const original = fetchedContents.current[selectedFile];
+    if (original === undefined) return;
+    setFileContents(prev => ({ ...prev, [selectedFile]: original }));
+    setEditedContent(prev => {
+      const next = { ...prev };
+      delete next[selectedFile];
+      return next;
+    });
+  }, [selectedFile]);
 
   // Handle discarding edits
   const handleDiscardEdits = useCallback(() => {
@@ -1070,6 +1065,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   }, [selectedFile, editedContent, fileContents]);
 
   const hasUnsavedChanges = editMode && editedContent[selectedFile] !== fileContents[selectedFile];
+  const isEdited = (path: string) =>
+    path in fetchedContents.current && fileContents[path] !== undefined && fileContents[path] !== fetchedContents.current[path];
+  const selectedFileEdited = isEdited(selectedFile);
 
   const content = fileContents[selectedFile] || '      * File content not available';
   const lines = content.split('\n');
@@ -1206,6 +1204,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                       style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                     >
                       {file.name}
+                      {isEdited(file.path) && (
+                        <span className="ml-1.5 text-[9px] text-[#d29922]" title="Edited in this session (not on GitHub)">edited</span>
+                      )}
                     </span>
                     <span
                       className="text-[9px] text-[#5b6577] ml-2 shrink-0"
@@ -1268,27 +1269,50 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           )}
           <div className="ml-auto flex items-center gap-2">
             {saveConfirmation && (
-              <span className="text-[10px] text-[#45c4b0]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                Saved
+              <span
+                className="text-[10px] text-[#45c4b0] whitespace-nowrap"
+                style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                title="Your edits are used in this session only; nothing is saved to GitHub"
+              >
+                Applied · this session only
               </span>
+            )}
+            {selectedFileEdited && !editMode && (
+              <>
+                <span
+                  className="text-[9px] text-[#d29922] px-1.5 py-0.5 rounded border border-[#d2992240] bg-[#d2992210] whitespace-nowrap"
+                  style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                  title="Edited in this session only; GitHub's version is unchanged"
+                >
+                  Edited
+                </span>
+                <button
+                  onClick={handleRevertToGithub}
+                  className="text-[10px] text-[#9fb0c6] hover:text-[#e6edf7] px-1.5 py-0.5 rounded transition-colors whitespace-nowrap"
+                  style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                  title="Discard the applied edits and show GitHub's version"
+                >
+                  Revert
+                </button>
+              </>
             )}
             {editMode ? (
               <>
                 <button
                   onClick={handleSaveCode}
-                  disabled={saving || !hasUnsavedChanges}
+                  disabled={!hasUnsavedChanges}
+                  title="Use these edits for this session (they are not saved to GitHub)"
                   className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
-                    saving || !hasUnsavedChanges
+                    !hasUnsavedChanges
                       ? 'text-[#5b6577] bg-[#1e2736] cursor-not-allowed'
                       : 'text-[#0a0e14] bg-[#45c4b0] hover:bg-[#3aad9c]'
                   }`}
                   style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                 >
-                  {saving ? 'Saving...' : 'Save'}
+                  Apply edits
                 </button>
                 <button
                   onClick={handleDiscardEdits}
-                  disabled={saving}
                   className="text-[10px] text-[#9fb0c6] hover:text-[#e6edf7] px-2 py-0.5 rounded transition-colors"
                   style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                 >
@@ -1553,11 +1577,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         {/* Bottom hint bar */}
         <div className="border-t border-[#1e2736] bg-[#0c1018] px-3 py-2">
           <p className="text-[10.5px] text-[#5b6577]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-            {saving
-              ? 'Saving edited code...'
-              : editMode
+            {editMode
               ? hasUnsavedChanges
-                ? 'You have unsaved changes — click Save or Discard'
+                ? 'You have unapplied changes — click Apply edits (this session only) or Discard'
                 : 'Editing — make changes to the code above'
               : loading
               ? 'Analyzing selected code...'
@@ -1631,23 +1653,27 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               </div>
             ) : (
             <div className={`px-3 py-1 border-b border-[#1e2736] flex items-center gap-2 ${
-              brdCached ? 'bg-[#45c4b010]' : 'bg-[#58b0ff08]'
+              brdFromEdits ? 'bg-[#d2992210]' : brdCached ? 'bg-[#45c4b010]' : 'bg-[#58b0ff08]'
             }`}>
               <span
                 className={`text-[9px] px-1.5 py-0.5 rounded ${
-                  brdCached
+                  brdFromEdits
+                    ? 'text-[#d29922] bg-[#d2992218]'
+                    : brdCached
                     ? 'text-[#45c4b0] bg-[#45c4b018]'
                     : 'text-[#58b0ff] bg-[#58b0ff18]'
                 }`}
                 style={{ fontFamily: "'IBM Plex Mono', monospace" }}
               >
-                {brdCached ? 'Cached' : 'Fresh'}
+                {brdFromEdits ? 'Your edits' : brdCached ? 'Cached' : 'Fresh'}
               </span>
               <span
                 className="text-[9px] text-[#5b6577]"
                 style={{ fontFamily: "'IBM Plex Mono', monospace" }}
               >
-                {brdCached ? 'Served from cache — code unchanged' : 'Newly generated from source'}
+                {brdFromEdits
+                  ? 'Built from your edits — not on GitHub'
+                  : brdCached ? 'Served from cache — code unchanged' : 'Newly generated from source'}
               </span>
             </div>
             )}

@@ -9,8 +9,9 @@ from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from config import Config
 from services.brd_generation import SECTION_KEYS, build_system_blocks, generate_sections, order_sections
-from services.brd_cache import get_cached_brd, save_brd_cache, check_brd_freshness, delete_cached_brd
-from services.code_edits_cache import save_code_edits
+from datetime import datetime, timezone
+
+from services.brd_cache import check_brd_freshness, find_cached_brd, github_version, save_brd
 from services.github_files import _parse_github_url
 from services.line_refs import number_lines, reanchor_brd_sections
 from services.llm_provider import get_provider, get_model_from_request
@@ -101,9 +102,11 @@ class _BrdRequest:
         self.repo_url = data.get("repo_url", "")
         self.commit_sha = data.get("commit_sha", "")
         self.branch = data.get("branch", "")
+        # Set by the browser when the user changed this file in Business Review
+        self.edited = data.get("edited")
         self.program_name, self.program_id = _extract_program_id(self.file_path)
         self.owner, self.repo = None, None
-        if self.repo_url and self.commit_sha and self.branch:
+        if self.repo_url and self.branch:
             try:
                 self.owner, self.repo, _ = _parse_github_url(self.repo_url)
             except ValueError:
@@ -111,7 +114,22 @@ class _BrdRequest:
 
     @property
     def cacheable(self) -> bool:
-        return bool(self.owner and self.repo and self.commit_sha and self.branch)
+        # The cache key is the analysed code itself, so no commit is needed
+        return bool(self.owner and self.repo and self.branch)
+
+    def github_code(self) -> tuple[str | None, str]:
+        """(GitHub's content of this file, commit) from the source cache, or (None, "")."""
+        gh = github_version(self.owner, self.repo, self.branch) if self.cacheable else None
+        if not gh:
+            return None, ""
+        return gh[0].get(self.file_path), gh[1]
+
+    @property
+    def from_edits(self) -> bool:
+        if isinstance(self.edited, bool):
+            return self.edited
+        github_content, _ = self.github_code()
+        return github_content is not None and github_content != self.program_content
 
 
 def _parse_brd_request():
@@ -128,15 +146,16 @@ def _parse_brd_request():
 
 
 def _cached_brd_response(req: _BrdRequest) -> dict | None:
-    """The cached BRD for this program/commit, re-anchored, or None."""
+    """The cached BRD for exactly this code, re-anchored, or None."""
     if not req.cacheable:
         return None
-    cached = get_cached_brd(req.owner, req.repo, req.branch, req.program_id)
-    if not cached or cached.get("commit_sha") != req.commit_sha:
+    cached = find_cached_brd(req.owner, req.repo, req.branch, req.file_path, req.program_content)
+    if not cached:
         return None
     logger.info(
-        "Serving cached BRD for %s/%s@%s program=%s (sha=%s)",
-        req.owner, req.repo, req.branch, req.program_id, req.commit_sha[:8],
+        "Serving cached BRD for %s/%s %s (%s)",
+        req.owner, req.repo, req.file_path,
+        "edited code" if cached.get("from_edits") else f"commit {cached.get('commit_sha', '')[:8]}",
     )
     # Re-anchor on every serve so BRDs cached before line verification
     # existed are corrected too (cheap and deterministic, no LLM call).
@@ -144,6 +163,7 @@ def _cached_brd_response(req: _BrdRequest) -> dict | None:
         "brd": _verify_line_references(cached["brd"], req.program_content),
         "cached": True,
         "generated_at": cached.get("generated_at", ""),
+        "from_edits": bool(cached.get("from_edits")),
     }
 
 
@@ -180,13 +200,17 @@ def _finish_brd(req: _BrdRequest, sections: dict, failed: dict) -> dict:
     }, req.program_content)
 
     generated_at = ""
+    from_edits = req.from_edits
     if req.cacheable and not failed:
-        save_brd_cache(req.owner, req.repo, req.branch, req.program_id, req.commit_sha, req.file_path, brd_data)
-        fresh = get_cached_brd(req.owner, req.repo, req.branch, req.program_id)
-        if fresh:
-            generated_at = fresh.get("generated_at", "")
+        github_content, github_commit = req.github_code()
+        # A commit is recorded only when the code is GitHub's own (it drives freshness)
+        commit = github_commit if github_content == req.program_content else ""
+        entry = save_brd(req.owner, req.repo, req.branch, req.file_path, req.program_content,
+                         brd_data, commit, from_edits)
+        generated_at = entry["generated_at"]
 
-    return {"brd": brd_data, "cached": False, "generated_at": generated_at, "failed_sections": failed}
+    return {"brd": brd_data, "cached": False, "generated_at": generated_at,
+            "failed_sections": failed, "from_edits": from_edits}
 
 
 def _failure_message(failed: dict) -> str:
@@ -353,7 +377,11 @@ def check_freshness():
     _, program_id = _extract_program_id(file_path)
 
     try:
-        result = check_brd_freshness(owner, repo, branch, program_id, file_path=file_path)
+        program_content = data.get("program_content")
+        result = check_brd_freshness(
+            owner, repo, branch, program_id, file_path=file_path,
+            program_content=program_content if isinstance(program_content, str) else None,
+        )
         return jsonify(result)
     except Exception as e:
         logger.error("Freshness check error: %s", e, exc_info=True)
@@ -362,45 +390,16 @@ def check_freshness():
 
 @program_brd_bp.route("/api/program-brd/save-code", methods=["POST"])
 def save_code():
-    """Save user-edited code to the local disk cache and invalidate the BRD cache.
+    """Kept so older web builds don't fail; it stores nothing.
 
-    Expects JSON body:
-        repo_url (str): The repository URL.
-        branch (str): Branch name.
-        file_path (str): The source file path.
-        content (str): The edited code content.
-
-    Returns:
-        JSON with { saved: true, saved_at: ISO timestamp }.
+    Business Review edits now apply to the user's session only. Writing them to a
+    shared server folder (never read back, visible to every user) and deleting
+    the cached BRD is what let edited code be served as the GitHub version.
     """
     data = request.get_json(silent=True)
     if data is None:
         return jsonify({"error": "Request body must be valid JSON"}), 400
-
-    repo_url = data.get("repo_url", "")
-    branch = data.get("branch", "")
-    file_path = data.get("file_path", "")
-    content = data.get("content")
-
-    if not repo_url or not branch or not file_path or content is None:
-        return jsonify({"error": "repo_url, branch, file_path, and content are required"}), 400
-
-    try:
-        owner, repo, _ = _parse_github_url(repo_url)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    _, program_id = _extract_program_id(file_path)
-    commit_sha = data.get("commit_sha", "")
-
-    try:
-        saved_at = save_code_edits(
-            owner, repo, branch, program_id, file_path, content, commit_sha
-        )
-        # Invalidate the BRD cache so next BRD request regenerates
-        delete_cached_brd(owner, repo, branch, program_id)
-
-        return jsonify({"saved": True, "saved_at": saved_at})
-    except Exception as e:
-        logger.error("Save code error: %s", e, exc_info=True)
-        return jsonify({"error": f"Failed to save code: {str(e)}"}), 500
+    if not data.get("file_path") or data.get("content") is None:
+        return jsonify({"error": "file_path and content are required"}), 400
+    return jsonify({"saved": True, "stored": False,
+                    "saved_at": datetime.now(timezone.utc).isoformat()})
