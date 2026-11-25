@@ -288,12 +288,6 @@ export function RadClient({ projectId }: RadClientProps) {
 
   const activeScreen = screens.find(s => s.id === activeScreenId) || screens[0];
 
-  const handleProductChange = useCallback((product: string) => {
-    if (product === 'demystifier') router.push('/demystifier');
-    else if (product === 'codeflux') router.push('/demystifier/codeflux');
-    else if (product === 'transformer') router.push('/demystifier/transformer');
-    else if (product === 'business-review') router.push('/demystifier/business-review');
-  }, [router]);
 
   // ── Theme handler ──
   const handleThemeChange = useCallback((themeId: string) => {
@@ -592,7 +586,7 @@ export function RadClient({ projectId }: RadClientProps) {
 
   return (
     <div className="flex flex-col h-screen bg-[#0a0e14]">
-      <TopBar activeProduct="rad" onProductChange={handleProductChange} />
+      <TopBar activeProduct="rad" />
 
       {/* App config bar */}
       <AppConfigPanel

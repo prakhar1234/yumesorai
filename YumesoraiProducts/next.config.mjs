@@ -1,5 +1,12 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  experimental: {
+    // Keep prefetched routes (e.g. product switcher targets) in the client router
+    // cache for 15 min instead of the default 5, so switching stays instant after idling.
+    staleTimes: {
+      static: 900,
+    },
+  },
   async headers() {
     return [
       {
