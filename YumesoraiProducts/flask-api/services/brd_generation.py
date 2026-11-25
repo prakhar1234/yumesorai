@@ -25,6 +25,8 @@ from typing import Iterator
 logger = logging.getLogger(__name__)
 
 # Canonical section order (also the order shown in the UI).
+from services.user_errors import AnswerTruncated
+
 SECTION_KEYS = [
     "purpose",
     "business_rules",
@@ -172,10 +174,10 @@ def generate_sections(client, model: str, system_blocks: list[dict]) -> Iterator
                 final = stream.get_final_message()
             stats = {"seconds": round(time.monotonic() - started, 2), **_usage_summary(final)}
             if getattr(final, "stop_reason", None) == "max_tokens":
-                return key, None, "the section was cut off (max_tokens reached)", stats
+                return key, None, AnswerTruncated("the section was cut off (max_tokens reached)"), stats
             return key, parse_section(key, "".join(chunks)), None, stats
-        except Exception as e:  # each section succeeds or fails on its own
-            return key, None, str(e), {"seconds": round(time.monotonic() - started, 2)}
+        except Exception as e:  # each section succeeds or fails on its own (the route turns it into a safe message)
+            return key, None, e, {"seconds": round(time.monotonic() - started, 2)}
         finally:
             if signal is not None:
                 signal.set()  # never leave the other sections waiting
@@ -186,7 +188,7 @@ def generate_sections(client, model: str, system_blocks: list[dict]) -> Iterator
         futures += [pool.submit(run, key, None) for key in SECTION_KEYS if key != FIRST_SECTION]
         for future in as_completed(futures):
             key, value, error, stats = future.result()
-            logger.info("BRD section %s: %s %s", key, "failed: " + error if error else "ok", stats)
+            logger.info("BRD section %s: %s %s", key, f"failed: {error}" if error else "ok", stats)
             yield key, value, error, stats
 
 

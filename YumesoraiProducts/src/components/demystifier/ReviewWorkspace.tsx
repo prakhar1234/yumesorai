@@ -24,17 +24,60 @@ interface ReviewEntry {
 // service does not have the streaming routes yet (404), the original JSON
 // endpoints are used instead.
 // ---------------------------------------------------------------------------
-function postJson(url: string, body: unknown): Promise<Response> {
-  return fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
+/** A failure explained for the user; `retryable` says whether trying again can help. */
+class RequestError extends Error {
+  retryable: boolean;
+  ref: string;
+
+  constructor(message: string, retryable = false, ref = '') {
+    super(message);
+    this.name = 'RequestError';
+    this.retryable = retryable;
+    this.ref = ref;
+  }
 }
 
-async function responseError(resp: Response, fallback: string): Promise<Error> {
-  const err = await resp.json().catch(() => ({ error: fallback }));
-  return new Error(err.error || `HTTP ${resp.status}`);
+const NETWORK_MESSAGE = "Can't reach Yumesorai — check your connection and try again.";
+
+/** Any thrown value as a RequestError (fetch/stream network failures are TypeErrors). */
+function toRequestError(e: unknown): RequestError {
+  if (e instanceof RequestError) return e;
+  if (e instanceof TypeError) return new RequestError(NETWORK_MESSAGE, true);
+  return new RequestError('Something went wrong. Please try again.', true);
+}
+
+async function postJson(url: string, body: unknown): Promise<Response> {
+  try {
+    return await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new RequestError(NETWORK_MESSAGE, true);
+  }
+}
+
+async function responseError(resp: Response, fallback: string): Promise<RequestError> {
+  const err = await resp.json().catch(() => null) as
+    { error?: string; code?: string; retryable?: boolean; ref?: string } | null;
+  // Explained by the server (short message, whether retrying helps, reference ID)
+  if (err && typeof err.code === 'string' && err.error) {
+    return new RequestError(err.error, err.retryable === true, err.ref ?? '');
+  }
+  // Never show raw server text for server-side failures
+  if (resp.status === 504) return new RequestError('The analysis service took too long to respond. Please try again.', true);
+  if (resp.status >= 500) return new RequestError("Couldn't reach the analysis service. Please try again.", true);
+  return new RequestError(err?.error || fallback, false);
+}
+
+/** RequestError from a Server-Sent Events "error" event. */
+function eventError(data: Record<string, unknown>, fallback: string): RequestError {
+  return new RequestError(
+    typeof data.error === 'string' ? data.error : fallback,
+    data.retryable === true,
+    typeof data.ref === 'string' ? data.ref : '',
+  );
 }
 
 /** Request a business review; `onText` receives the text written so far. Resolves with the final summary. */
@@ -59,11 +102,11 @@ async function fetchReviewSummary(
     } else if (event === 'done') {
       result.summary = typeof data.summary === 'string' ? data.summary : result.text;
     } else if (event === 'error') {
-      throw new Error(typeof data.error === 'string' ? data.error : 'Analysis failed');
+      throw eventError(data, 'The review could not be completed.');
     }
   });
   if (result.summary === null) {
-    throw new Error('The connection closed before the review finished. Please try again.');
+    throw new RequestError('The connection closed before the review finished. Please try again.', true);
   }
   return result.summary;
 }
@@ -124,13 +167,52 @@ async function fetchProgramBrd(
     } else if (event === 'done') {
       result.done = data as BrdResponse;
     } else if (event === 'error') {
-      throw new Error(typeof data.error === 'string' ? data.error : 'BRD generation failed');
+      throw eventError(data, 'The BRD could not be generated.');
     }
   });
   if (!result.done) {
-    throw new Error('The connection closed before the BRD finished. Please try again.');
+    throw new RequestError('The connection closed before the BRD finished. Please try again.', true);
   }
   return result.done;
+}
+
+/** An error with optional Retry and Dismiss buttons. */
+function ErrorNotice({ title, message, onRetry, retryDisabled = false, onDismiss, compact = false }: {
+  title?: string;
+  message: string;
+  onRetry?: () => void;
+  retryDisabled?: boolean;
+  onDismiss?: () => void;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      role="alert"
+      className={`bg-[#ef444420] border border-[#ef4444] rounded-md ${compact ? 'p-2' : 'p-2.5'}`}
+      style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+    >
+      {title && <p className="text-[11px] text-[#ef4444] font-semibold mb-1">{title}</p>}
+      <p className={`${compact ? 'text-[10px]' : 'text-[11px]'} text-[#ef9a9a] leading-relaxed`}>{message}</p>
+      {(onRetry || onDismiss) && (
+        <div className="flex items-center gap-2 mt-2">
+          {onRetry && (
+            <button
+              onClick={onRetry}
+              disabled={retryDisabled}
+              className="text-[10px] px-2 py-0.5 rounded border border-[#ef4444] text-[#ef4444] hover:bg-[#ef444420] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Retry
+            </button>
+          )}
+          {onDismiss && (
+            <button onClick={onDismiss} className="text-[10px] px-1.5 py-0.5 text-[#9fb0c6] hover:text-[#e6edf7] transition-colors">
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** Text that is still being written; stays scrolled to the newest line. */
@@ -521,6 +603,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [brdLoadingStage, setBrdLoadingStage] = useState('');
   const [brdLoadingDetail, setBrdLoadingDetail] = useState('');
   const [brdError, setBrdError] = useState<string | null>(null);
+  const [brdErrorRetryable, setBrdErrorRetryable] = useState(false);
   const [brdData, setBrdData] = useState<BrdData | null>(null);
   const [brdFilePath, setBrdFilePath] = useState('');
   const [brdCached, setBrdCached] = useState(false);
@@ -763,6 +846,21 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setOverlayReviews(prev => prev.filter(r => r.id !== id));
   }, []);
 
+  // The last failed review or regenerate, so Retry can run it again
+  type FailedAction =
+    | { kind: 'review'; snippet: string; filePath: string; startLine: number; endLine: number }
+    | { kind: 'regenerate'; review: ReviewEntry };
+  const [failure, setFailure] = useState<{ message: string; retryable: boolean; action: FailedAction } | null>(null);
+  const reportReviewError = useCallback((e: unknown, action: FailedAction) => {
+    const err = toRequestError(e);
+    setError(err.message);
+    setFailure({ message: err.message, retryable: err.retryable, action });
+  }, []);
+  const dismissError = useCallback(() => {
+    setError(null);
+    setFailure(null);
+  }, []);
+
   const handleReview = useCallback(async () => {
     if (!selectedText) return;
 
@@ -816,12 +914,12 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       setSelectedLineRange(null);
       window.getSelection()?.removeAllRanges();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unknown error');
+      reportReviewError(e, { kind: 'review', snippet, filePath: selectedFile, startLine, endLine });
     } finally {
       setLoading(false);
       clearStreamingText();
     }
-  }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents, testingMode, clearStreamingText, showStreamingText]);
+  }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents, testingMode, clearStreamingText, showStreamingText, reportReviewError]);
 
   const handleRegenerate = useCallback(async (oldReview: ReviewEntry) => {
     // One regeneration per review: repeated clicks don't start (and pay for) another
@@ -851,7 +949,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       setReviews(prev => prev.map(r => r.id === oldReview.id ? updated : r));
       setOverlayReviews(prev => prev.map(r => r.id === oldReview.id ? updated : r));
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unknown error');
+      reportReviewError(e, { kind: 'regenerate', review: oldReview });
     } finally {
       regeneratingIds.current.delete(oldReview.id);
       delete regenPending.current[oldReview.id];
@@ -861,7 +959,52 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         return next;
       });
     }
-  }, [repoUrl, testingMode, showRegenText]);
+  }, [repoUrl, testingMode, showRegenText, reportReviewError]);
+
+  // Run a failed new review again (same lines and code; the selection may be gone)
+  const retryReview = useCallback(async (action: Extract<FailedAction, { kind: 'review' }>) => {
+    setLoading(true);
+    setError(null);
+    setFailure(null);
+    setHighlightedLines({ start: action.startLine, end: action.endLine });
+    clearStreamingText();
+    try {
+      const summary = await fetchReviewSummary({
+        snippet: action.snippet,
+        file_path: action.filePath,
+        repo_url: repoUrl,
+        start_line: action.startLine,
+        ...(testingMode && { testing_mode: true }),
+      }, showStreamingText);
+      const entry: ReviewEntry = {
+        id: nextId.current++,
+        snippet: action.snippet,
+        filePath: action.filePath,
+        summary: summary || 'No summary returned.',
+        timestamp: new Date(),
+        startLine: action.startLine,
+        endLine: action.endLine,
+      };
+      setOverlayReviews(prev => [entry, ...prev]);
+      setReviews(prev => [entry, ...prev]);
+    } catch (e) {
+      reportReviewError(e, action);
+    } finally {
+      setLoading(false);
+      clearStreamingText();
+    }
+  }, [repoUrl, testingMode, clearStreamingText, showStreamingText, reportReviewError]);
+
+  const canRetry = !!failure && failure.retryable && failure.message === error;
+  const handleRetry = useCallback(() => {
+    if (!failure) return;
+    const { action } = failure;
+    setError(null);
+    setFailure(null);
+    if (action.kind === 'review') retryReview(action);
+    else handleRegenerate(action.review);
+  }, [failure, retryReview, handleRegenerate]);
+
 
   /**
    * Show the BRD for `filePath` (cached or newly generated). `regenerate` passes
@@ -991,7 +1134,11 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         setBrdError('No BRD data returned from API');
       }
     } catch (e) {
-      if (isCurrent()) setBrdError(e instanceof Error ? e.message : 'Unknown error');
+      if (isCurrent()) {
+        const err = toRequestError(e);
+        setBrdError(err.message);
+        setBrdErrorRetryable(err.retryable);
+      }
     } finally {
       if (isCurrent()) {
         setBrdLoading(false);
@@ -1547,8 +1694,19 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         </div>
 
         {/* Overlay review cards — stacked on the editor */}
-        {(overlayReviews.length > 0 || loading) && (
+        {(overlayReviews.length > 0 || loading || !!error) && (
           <div className="absolute bottom-10 right-4 z-40 flex flex-col-reverse gap-2 max-h-[60%] overflow-y-auto" style={{ width: 340 }}>
+            {error && !loading && (
+              <div className="shadow-xl rounded-md" style={{ backgroundColor: '#111823' }}>
+                <ErrorNotice
+                  title="Review failed"
+                  message={error}
+                  compact
+                  onRetry={canRetry ? handleRetry : undefined}
+                  onDismiss={dismissError}
+                />
+              </div>
+            )}
             {loading && (
               <div
                 className="rounded-lg border border-[#232c3c] shadow-xl p-3"
@@ -1700,9 +1858,13 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               </button>
             </div>
             <div className="flex-1 flex items-center justify-center px-4">
-              <div className="bg-[#ef444420] border border-[#ef4444] rounded-lg p-4 max-w-sm">
-                <p className="text-[11px] text-[#ef4444] font-semibold mb-1">BRD Generation Failed</p>
-                <p className="text-[10px] text-[#ef9a9a] leading-relaxed">{brdError}</p>
+              <div className="max-w-sm w-full">
+                <ErrorNotice
+                  title="BRD Generation Failed"
+                  message={brdError}
+                  compact
+                  onRetry={brdErrorRetryable && brdFilePath ? () => generateBrd(brdFilePath) : undefined}
+                />
               </div>
             </div>
           </div>
@@ -1916,11 +2078,12 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
             {/* Error state */}
             {error && (
               <div className="px-3 py-3 border-b border-[#1e2736]">
-                <div className="bg-[#ef444420] border border-[#ef4444] rounded-md p-2.5">
-                  <span className="text-[11px] text-[#ef4444]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                    {error}
-                  </span>
-                </div>
+                <ErrorNotice
+                  message={error}
+                  onRetry={canRetry ? handleRetry : undefined}
+                  retryDisabled={loading && failure?.action.kind === 'review'}
+                  onDismiss={dismissError}
+                />
               </div>
             )}
 

@@ -15,6 +15,7 @@ from services.brd_cache import check_brd_freshness, find_cached_brd, github_vers
 from services.github_files import _parse_github_url
 from services.line_refs import number_lines, reanchor_brd_sections
 from services.llm_provider import get_provider, get_model_from_request
+from services.user_errors import combine_failures, user_error
 
 logger = logging.getLogger(__name__)
 
@@ -210,11 +211,18 @@ def _finish_brd(req: _BrdRequest, sections: dict, failed: dict) -> dict:
         generated_at = entry["generated_at"]
 
     return {"brd": brd_data, "cached": False, "generated_at": generated_at,
-            "failed_sections": failed, "from_edits": from_edits}
+            "failed_sections": {k: p["error"] for k, p in failed.items()}, "from_edits": from_edits}
 
 
-def _failure_message(failed: dict) -> str:
-    return "BRD generation failed: " + "; ".join(f"{k}: {v}" for k, v in failed.items())
+def _section_failure(key: str, error) -> dict:
+    """Safe payload for a section that failed (the details go to the server log)."""
+    exc = error if isinstance(error, BaseException) else RuntimeError(str(error))
+    return user_error(exc, f"BRD section {key}")[0]
+
+
+def _failure_payload(failed: dict) -> dict:
+    """One safe message for a BRD where every section failed."""
+    return combine_failures(list(failed.values()))
 
 
 @program_brd_bp.route("/api/program-brd", methods=["POST"])
@@ -247,13 +255,13 @@ def program_brd():
             if kind == "section":
                 sections[key] = payload
             else:
-                failed[key] = payload
+                failed[key] = _section_failure(key, payload)
         if not sections:
-            return jsonify({"error": _failure_message(failed)}), 502
+            return jsonify(_failure_payload(failed)), 502
         return jsonify(_finish_brd(req, sections, failed))
     except Exception as e:
-        logger.error("Program BRD error: %s", e, exc_info=True)
-        return jsonify({"error": f"BRD generation failed: {str(e)}"}), 500
+        payload, status = user_error(e, "BRD generation")
+        return jsonify(payload), status
 
 
 _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
@@ -284,8 +292,8 @@ def program_brd_stream():
         # Resolve the provider (it reads the request) before streaming starts.
         provider = get_provider(Config, model_override=get_model_from_request())
     except Exception as e:
-        logger.error("Program BRD error: %s", e, exc_info=True)
-        return jsonify({"error": f"BRD generation failed: {str(e)}"}), 500
+        payload, status = user_error(e, "BRD generation")
+        return jsonify(payload), status
 
     def section_stream():
         """Run generation in a background thread so keep-alives can be sent while waiting."""
@@ -332,16 +340,15 @@ def program_brd_stream():
                     yield _sse("section", {"key": key, "value": shown,
                                            "completed": len(sections) + len(failed), "total": len(SECTION_KEYS)})
                 else:
-                    failed[key] = payload
-                    yield _sse("section_error", {"key": key, "error": payload,
+                    failed[key] = _section_failure(key, payload)
+                    yield _sse("section_error", {"key": key, **failed[key],
                                                  "completed": len(sections) + len(failed), "total": len(SECTION_KEYS)})
             if not sections:
-                yield _sse("error", {"error": _failure_message(failed)})
+                yield _sse("error", _failure_payload(failed))
                 return
             yield _sse("done", _finish_brd(req, sections, failed))
         except Exception as e:
-            logger.error("Program BRD stream error: %s", e, exc_info=True)
-            yield _sse("error", {"error": f"BRD generation failed: {str(e)}"})
+            yield _sse("error", user_error(e, "BRD generation")[0])
 
     return Response(stream_with_context(events()), mimetype="text/event-stream", headers=_SSE_HEADERS)
 
@@ -384,8 +391,8 @@ def check_freshness():
         )
         return jsonify(result)
     except Exception as e:
-        logger.error("Freshness check error: %s", e, exc_info=True)
-        return jsonify({"error": f"Freshness check failed: {str(e)}"}), 500
+        payload, status = user_error(e, "BRD freshness check")
+        return jsonify(payload), status
 
 
 @program_brd_bp.route("/api/program-brd/save-code", methods=["POST"])

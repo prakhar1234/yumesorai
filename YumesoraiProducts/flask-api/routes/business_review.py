@@ -7,6 +7,7 @@ from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from config import Config
 from services.llm_provider import get_provider, get_model_from_request
+from services.user_errors import user_error
 
 logger = logging.getLogger(__name__)
 
@@ -104,8 +105,8 @@ def business_review():
         return jsonify({"summary": summary})
 
     except Exception as e:
-        logger.error("Business review error: %s", e, exc_info=True)
-        return jsonify({"error": f"Analysis failed: {str(e)}"}), 500
+        payload, status = user_error(e, "Business review")
+        return jsonify(payload), status
 
 
 def _sse(event: str, data: dict) -> str:
@@ -128,8 +129,8 @@ def business_review_stream():
         # Resolve the provider (it reads the request) before streaming starts.
         provider = get_provider(Config, model_override=get_model_from_request())
     except Exception as e:
-        logger.error("Business review error: %s", e, exc_info=True)
-        return jsonify({"error": f"Analysis failed: {str(e)}"}), 500
+        payload, status = user_error(e, "Business review")
+        return jsonify(payload), status
 
     def events():
         # Sent at once so the response headers go out before the model's first token.
@@ -152,8 +153,7 @@ def business_review_stream():
                 yield _sse("delta", {"text": summary})
             yield _sse("done", {"summary": summary})
         except Exception as e:
-            logger.error("Business review stream error: %s", e, exc_info=True)
-            yield _sse("error", {"error": f"Analysis failed: {str(e)}"})
+            yield _sse("error", user_error(e, "Business review")[0])
 
     return Response(
         stream_with_context(events()),
