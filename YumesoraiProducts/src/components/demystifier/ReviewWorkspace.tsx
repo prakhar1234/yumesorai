@@ -1680,14 +1680,14 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                       className="text-[10px] text-[#d29922] font-semibold"
                       style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                     >
-                      Newer commits found on GitHub
+                      This program changed on GitHub since the BRD was generated
                     </p>
                     <p
                       className="text-[9px] text-[#5b6577] mt-0.5"
                       style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                     >
                       BRD generated: {brdGeneratedAt ? new Date(brdGeneratedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' + new Date(brdGeneratedAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : 'unknown'}
-                      {'  ·  Latest commit: '}
+                      {'  ·  Program changed: '}
                       {brdLatestCommitInfo.date ? new Date(brdLatestCommitInfo.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : 'unknown'}
                     </p>
                     <button

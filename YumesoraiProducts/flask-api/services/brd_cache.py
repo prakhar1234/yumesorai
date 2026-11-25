@@ -4,7 +4,11 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
 from datetime import datetime, timezone
+
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -77,15 +81,71 @@ def delete_cached_brd(
     return False
 
 
-def check_brd_freshness(
-    owner: str, repo: str, branch: str, program_id: str
+# Freshness results per (owner, repo, branch, file, BRD commit) for a few minutes:
+# opening a BRD checks freshness more than once, and GitHub allows 60 calls/hour.
+_FRESHNESS_TTL_S = 300
+_freshness_cache: dict[tuple, tuple[float, dict]] = {}
+_freshness_lock = threading.Lock()
+
+
+def _program_change_since(
+    owner: str, repo: str, branch: str, file_path: str, brd_commit_sha: str
 ) -> dict:
-    """Check if a cached BRD is stale vs GitHub's latest commit.
+    """Has ``file_path`` changed on ``branch`` since ``brd_commit_sha``?
 
-    Returns a dict with freshness info and timestamps.
+    Asks GitHub for the latest commit that touched this file (one call). If it
+    is the BRD's commit, or already contained in it (one compare call), the
+    program is unchanged. Returns {"changed": bool, "sha", "date", "message"}
+    for that latest commit. Raises on any GitHub error.
     """
-    from services.github_files import get_latest_commit_info
+    from services.github_files import _github_headers
 
+    headers = _github_headers()
+    api = f"https://api.github.com/repos/{owner}/{repo}"
+    resp = requests.get(
+        f"{api}/commits",
+        params={"sha": branch, "path": file_path, "per_page": 1},
+        headers=headers,
+        timeout=15,
+    )
+    resp.raise_for_status()
+    commits = resp.json()
+    if not commits:
+        raise LookupError(f"No commits found for {file_path} on {branch}")
+
+    latest = commits[0]
+    commit = latest.get("commit", {})
+    info = {
+        "sha": latest.get("sha", ""),
+        "date": (commit.get("committer") or {}).get("date", ""),
+        "message": (commit.get("message") or "").split("\n", 1)[0],
+    }
+    if info["sha"] == brd_commit_sha:
+        return {**info, "changed": False}
+
+    # Is the file's latest change already part of the BRD's commit?
+    # compare/{file_commit}...{brd_commit}: "ahead"/"identical" means it is.
+    cmp = requests.get(
+        f"{api}/compare/{info['sha']}...{brd_commit_sha}", headers=headers, timeout=15
+    )
+    cmp.raise_for_status()
+    status = cmp.json().get("status", "")
+    return {**info, "changed": status not in ("ahead", "identical")}
+
+
+def check_brd_freshness(
+    owner: str, repo: str, branch: str, program_id: str, file_path: str = ""
+) -> dict:
+    """Check whether a cached BRD is out of date because **its program** changed.
+
+    Only commits that touched this program's file count: a commit elsewhere in
+    the repository does not make the BRD stale. If GitHub cannot be asked
+    (offline, rate limit, unknown commit), the result is "unknown": no update
+    is claimed, so no banner is shown for something that was not checked.
+
+    Returns a dict with freshness info and timestamps; ``latest_commit_*``
+    describe the latest commit that touched the program.
+    """
     result = {
         "has_cached_brd": False,
         "is_fresh": False,
@@ -95,6 +155,7 @@ def check_brd_freshness(
         "latest_commit_date": "",
         "latest_commit_message": "",
         "updates_available": False,
+        "freshness_unknown": False,
     }
 
     # Check if we have a cached BRD
@@ -106,24 +167,34 @@ def check_brd_freshness(
     result["cached_commit_sha"] = cached.get("commit_sha", "")
     result["cached_generated_at"] = cached.get("generated_at", "")
 
-    # Fetch latest commit info from GitHub
-    try:
-        latest = get_latest_commit_info(owner, repo, branch)
-    except Exception as e:
-        logger.warning(
-            "Could not check freshness for %s/%s@%s: %s",
-            owner, repo, branch, e,
-        )
-        # Can't verify — assume stale to be safe
-        result["updates_available"] = True
+    path = file_path or cached.get("file_path", "")
+    brd_commit = result["cached_commit_sha"]
+    if not path or not brd_commit or brd_commit == "unknown":
+        result["freshness_unknown"] = True
         return result
 
-    result["latest_commit_sha"] = latest["sha"]
-    result["latest_commit_date"] = latest["date"]
-    result["latest_commit_message"] = latest["message"]
+    key = (owner, repo, branch, path, brd_commit)
+    now = time.monotonic()
+    with _freshness_lock:
+        hit = _freshness_cache.get(key)
+    if hit and now - hit[0] < _FRESHNESS_TTL_S:
+        change = hit[1]
+    else:
+        try:
+            change = _program_change_since(owner, repo, branch, path, brd_commit)
+        except Exception as e:
+            logger.warning(
+                "Could not check BRD freshness for %s/%s@%s %s: %s",
+                owner, repo, branch, path, e,
+            )
+            result["freshness_unknown"] = True
+            return result
+        with _freshness_lock:
+            _freshness_cache[key] = (now, change)
 
-    is_fresh = latest["sha"] == result["cached_commit_sha"]
-    result["is_fresh"] = is_fresh
-    result["updates_available"] = not is_fresh
-
+    result["latest_commit_sha"] = change["sha"]
+    result["latest_commit_date"] = change["date"]
+    result["latest_commit_message"] = change["message"]
+    result["is_fresh"] = not change["changed"]
+    result["updates_available"] = change["changed"]
     return result
