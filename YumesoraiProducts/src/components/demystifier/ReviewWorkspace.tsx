@@ -229,11 +229,15 @@ function renderSummaryWithRefs(
 // ---------------------------------------------------------------------------
 // Review Card (expandable + downloadable)
 // ---------------------------------------------------------------------------
-function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate }: {
+function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, regenerating = false, liveText = '' }: {
   review: ReviewEntry;
   onDismiss?: (id: number) => void;
   onHighlightLines?: (startLine: number, endLine: number) => void;
   onRegenerate?: (review: ReviewEntry) => void;
+  /** This review is being regenerated; further clicks are ignored. */
+  regenerating?: boolean;
+  /** Text of the new version written so far. */
+  liveText?: string;
 }) {
   const [expanded, setExpanded] = useState(false);
 
@@ -290,10 +294,11 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate }: {
           {onRegenerate && (
             <button
               onClick={() => onRegenerate(review)}
-              className="text-[9px] text-[#5b6577] hover:text-[#45c4b0] transition-colors px-1"
-              title="Regenerate review"
+              disabled={regenerating}
+              className="text-[9px] text-[#5b6577] hover:text-[#45c4b0] transition-colors px-1 disabled:text-[#45c4b0] disabled:cursor-wait"
+              title={regenerating ? 'Regenerating…' : 'Regenerate review'}
             >
-              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+              <svg className={regenerating ? 'animate-spin' : undefined} width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M2 8a6 6 0 0 1 10.3-4.2M14 2v4h-4M14 8a6 6 0 0 1-10.3 4.2M2 14v-4h4" />
               </svg>
             </button>
@@ -334,11 +339,22 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate }: {
           className="text-[10px] text-[#45c4b0] uppercase tracking-wider block mb-1.5"
           style={{ fontFamily: "'IBM Plex Mono', monospace" }}
         >
-          Business Logic
+          {regenerating ? 'Regenerating…' : 'Business Logic'}
         </span>
-        <div className={`text-[11px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap ${expanded ? '' : 'line-clamp-4'}`}>
-          {renderSummaryWithRefs(review.summary, onHighlightLines)}
-        </div>
+        {regenerating ? (
+          liveText ? (
+            <StreamingText text={liveText} className="text-[11px] text-[#c9d4e3] leading-relaxed max-h-60" />
+          ) : (
+            <div className="text-[11px] text-[#5b6577] flex items-center gap-2">
+              <span className="w-3 h-3 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin" />
+              Analyzing…
+            </div>
+          )
+        ) : (
+          <div className={`text-[11px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap ${expanded ? '' : 'line-clamp-4'}`}>
+            {renderSummaryWithRefs(review.summary, onHighlightLines)}
+          </div>
+        )}
       </div>
 
       {/* Expand toggle */}
@@ -538,6 +554,33 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   }, []);
   useEffect(() => () => {
     if (streamFrame.current !== null) cancelAnimationFrame(streamFrame.current);
+  }, []);
+
+  // Reviews being regenerated: id -> text of the new version so far. The ref
+  // is the guard (updated synchronously, so a second click is always ignored).
+  const [regenerating, setRegenerating] = useState<Record<number, string>>({});
+  const regeneratingIds = useRef<Set<number>>(new Set());
+  const regenPending = useRef<Record<number, string>>({});
+  const regenFrame = useRef<number | null>(null);
+  const showRegenText = useCallback((id: number, text: string) => {
+    regenPending.current[id] = text;
+    if (regenFrame.current === null) {
+      regenFrame.current = requestAnimationFrame(() => {
+        regenFrame.current = null;
+        const pending = regenPending.current;
+        regenPending.current = {};
+        setRegenerating(prev => {
+          const next = { ...prev };
+          for (const [key, value] of Object.entries(pending)) {
+            if (Number(key) in next) next[Number(key)] = value;
+          }
+          return next;
+        });
+      });
+    }
+  }, []);
+  useEffect(() => () => {
+    if (regenFrame.current !== null) cancelAnimationFrame(regenFrame.current);
   }, []);
 
   // Freshness check state
@@ -781,12 +824,14 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents, testingMode, clearStreamingText, showStreamingText]);
 
   const handleRegenerate = useCallback(async (oldReview: ReviewEntry) => {
-    setLoading(true);
+    // One regeneration per review: repeated clicks don't start (and pay for) another
+    if (regeneratingIds.current.has(oldReview.id)) return;
+    regeneratingIds.current.add(oldReview.id);
+    setRegenerating(prev => ({ ...prev, [oldReview.id]: '' }));
     setError(null);
 
     setHighlightedLines({ start: oldReview.startLine, end: oldReview.endLine });
 
-    clearStreamingText();
     try {
       const summary = await fetchReviewSummary({
         snippet: oldReview.snippet,
@@ -794,7 +839,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         repo_url: repoUrl,
         start_line: oldReview.startLine,
         ...(testingMode && { testing_mode: true }),
-      }, showStreamingText);
+      }, text => showRegenText(oldReview.id, text));
       const data = { summary };
 
       const updated: ReviewEntry = {
@@ -808,10 +853,15 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unknown error');
     } finally {
-      setLoading(false);
-      clearStreamingText();
+      regeneratingIds.current.delete(oldReview.id);
+      delete regenPending.current[oldReview.id];
+      setRegenerating(prev => {
+        const next = { ...prev };
+        delete next[oldReview.id];
+        return next;
+      });
     }
-  }, [repoUrl, testingMode, clearStreamingText, showStreamingText]);
+  }, [repoUrl, testingMode, showRegenText]);
 
   /**
    * Show the BRD for `filePath` (cached or newly generated). `regenerate` passes
@@ -1535,10 +1585,11 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       onClick={() => handleRegenerate(review)}
-                      className="text-[#5b6577] hover:text-[#45c4b0] transition-colors px-1"
-                      title="Regenerate review"
+                      disabled={review.id in regenerating}
+                      className="text-[#5b6577] hover:text-[#45c4b0] transition-colors px-1 disabled:text-[#45c4b0] disabled:cursor-wait"
+                      title={review.id in regenerating ? 'Regenerating…' : 'Regenerate review'}
                     >
-                      <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                      <svg className={review.id in regenerating ? 'animate-spin' : undefined} width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                         <path d="M2 8a6 6 0 0 1 10.3-4.2M14 2v4h-4M14 8a6 6 0 0 1-10.3 4.2M2 14v-4h4" />
                       </svg>
                     </button>
@@ -1558,16 +1609,29 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                   </div>
                 </div>
                 <div className="px-3 pb-2.5">
-                  <span className="text-[8px] text-[#45c4b0] uppercase tracking-wider block mb-1">Business Logic</span>
-                  <div className="text-[10px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap max-h-24 overflow-y-auto">
-                    {renderSummaryWithRefs(review.summary, (start, end) => {
-                      setHighlightedLines({ start, end });
-                      requestAnimationFrame(() => {
-                        const el = lineRefs.current.get(start);
-                        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                      });
-                    })}
-                  </div>
+                  <span className="text-[8px] text-[#45c4b0] uppercase tracking-wider block mb-1">
+                    {review.id in regenerating ? 'Regenerating…' : 'Business Logic'}
+                  </span>
+                  {review.id in regenerating ? (
+                    regenerating[review.id] ? (
+                      <StreamingText text={regenerating[review.id]} className="text-[10px] text-[#c9d4e3] leading-relaxed max-h-24" />
+                    ) : (
+                      <div className="text-[10px] text-[#5b6577] flex items-center gap-2">
+                        <span className="w-3 h-3 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin" />
+                        Analyzing…
+                      </div>
+                    )
+                  ) : (
+                    <div className="text-[10px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap max-h-24 overflow-y-auto">
+                      {renderSummaryWithRefs(review.summary, (start, end) => {
+                        setHighlightedLines({ start, end });
+                        requestAnimationFrame(() => {
+                          const el = lineRefs.current.get(start);
+                          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        });
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             ))}
@@ -1866,6 +1930,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 key={review.id}
                 review={review}
                 onRegenerate={handleRegenerate}
+                regenerating={review.id in regenerating}
+                liveText={regenerating[review.id] ?? ''}
                 onHighlightLines={(start, end) => {
                   if (review.filePath !== selectedFile) {
                     setSelectedFile(review.filePath);
