@@ -23,6 +23,49 @@ interface BrdModalProps {
   error: string | null;
   data: BrdData | null;
   filePath: string;
+  /** Where the BRD came from, written into the exports. */
+  info?: BrdExportInfo;
+}
+
+/** Facts about a BRD that exports state, so readers of the file see what the panel shows. */
+export interface BrdExportInfo {
+  /** When the BRD was generated (ISO time); empty if not recorded. */
+  generatedAt: string;
+  /** Built from code edited in this session, not GitHub's code. */
+  fromEdits: boolean;
+  /** The program changed on GitHub after the BRD was generated; the change's ISO date if known. */
+  changedOnGitHub: { date: string } | null;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** "23 Oct 2026, 17:07 UTC" (UTC, so the moment reads the same for anyone). Empty for a missing/invalid time. */
+export function formatUtcTime(iso: string, withTime = true): string {
+  const d = iso ? new Date(iso) : null;
+  if (!d || Number.isNaN(d.getTime())) return '';
+  const date = `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+  if (!withTime) return date;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date}, ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
+/** The metadata lines exports add after "Source File" (label, text, is it a warning). */
+export function brdExportNotes(info: BrdExportInfo | undefined): { label: string; text: string; warning?: boolean }[] {
+  const notes: { label: string; text: string; warning?: boolean }[] = [
+    { label: 'Generated', text: formatUtcTime(info?.generatedAt ?? '') || 'not recorded' },
+  ];
+  if (info?.fromEdits) {
+    notes.push({ label: 'Source', text: 'Your edits (not on GitHub)', warning: true });
+  }
+  if (info?.changedOnGitHub) {
+    const changed = formatUtcTime(info.changedOnGitHub.date, false);
+    notes.push({
+      label: 'Note',
+      text: `This program changed on GitHub since this BRD was generated${changed ? ` (changed ${changed})` : ''}.`,
+      warning: true,
+    });
+  }
+  return notes;
 }
 
 export interface CodeReference {
@@ -241,14 +284,16 @@ function renderValue(value: unknown): JSX.Element {
 // ---------------------------------------------------------------------------
 // Convert BRD data to Markdown for download
 // ---------------------------------------------------------------------------
-function brdToMarkdown(data: BrdData, filePath: string): string {
+function brdToMarkdown(data: BrdData, filePath: string, info?: BrdExportInfo): string {
   const lines: string[] = [];
   lines.push(`# Business Requirements Document`);
   lines.push('');
   lines.push(`**Program ID:** ${data.program_id}`);
   lines.push(`**Program Name:** ${data.program_name}`);
   lines.push(`**Source File:** ${filePath}`);
-  lines.push(`**Generated:** ${new Date().toISOString().split('T')[0]}`);
+  for (const note of brdExportNotes(info)) {
+    lines.push(`**${note.label}:** ${note.text}`);
+  }
   lines.push('');
   lines.push('---');
   lines.push('');
@@ -474,7 +519,7 @@ function renderValueToPdf(
   return y;
 }
 
-function brdToPdf(data: BrdData, filePath: string): void {
+function brdToPdf(data: BrdData, filePath: string, info?: BrdExportInfo): void {
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   let y = PDF_MARGIN_TOP;
 
@@ -495,8 +540,17 @@ function brdToPdf(data: BrdData, filePath: string): void {
   y += PDF_LINE_HEIGHT;
   doc.text(`Source File: ${filePath}`, PDF_MARGIN_LEFT, y);
   y += PDF_LINE_HEIGHT;
-  doc.text(`Generated: ${new Date().toISOString().split('T')[0]}`, PDF_MARGIN_LEFT, y);
-  y += 10;
+  for (const note of brdExportNotes(info)) {
+    if (note.warning) doc.setTextColor(160, 100, 0);
+    else doc.setTextColor(80, 80, 80);
+    const noteLines = doc.splitTextToSize(`${note.label}: ${note.text}`, PDF_PAGE_WIDTH - PDF_MARGIN_LEFT - PDF_MARGIN_RIGHT);
+    for (const line of noteLines) {
+      doc.text(line, PDF_MARGIN_LEFT, y);
+      y += PDF_LINE_HEIGHT;
+    }
+  }
+  doc.setTextColor(80, 80, 80);
+  y += 10 - PDF_LINE_HEIGHT;
 
   // Horizontal rule
   doc.setDrawColor(180, 180, 180);
@@ -520,7 +574,7 @@ function brdToPdf(data: BrdData, filePath: string): void {
   doc.save(`BRD_${data.program_id}.pdf`);
 }
 
-export function BrdModal({ open, onClose, loading, error, data, filePath }: BrdModalProps) {
+export function BrdModal({ open, onClose, loading, error, data, filePath, info }: BrdModalProps) {
   // Close on Escape key
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
@@ -538,7 +592,7 @@ export function BrdModal({ open, onClose, loading, error, data, filePath }: BrdM
 
   const handleDownload = useCallback(() => {
     if (!data) return;
-    const md = brdToMarkdown(data, filePath);
+    const md = brdToMarkdown(data, filePath, info);
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -548,12 +602,12 @@ export function BrdModal({ open, onClose, loading, error, data, filePath }: BrdM
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  }, [data, filePath]);
+  }, [data, filePath, info]);
 
   const handleDownloadPdf = useCallback(() => {
     if (!data) return;
-    brdToPdf(data, filePath);
-  }, [data, filePath]);
+    brdToPdf(data, filePath, info);
+  }, [data, filePath, info]);
 
   if (!open) return null;
 

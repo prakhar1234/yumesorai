@@ -2,6 +2,7 @@
 
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { renderReviewMarkdown, reviewMarkdownToPlainText } from './reviewMarkdown';
+import type { BrdExportInfo } from './BrdModal';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { readSSE } from './sse';
@@ -655,6 +656,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [brdFromEdits, setBrdFromEdits] = useState(false);
 
   const [brdGeneratedAt, setBrdGeneratedAt] = useState<string>('');
+  // When the shown BRD finished in this browser (exports use it if the server recorded no time)
+  const [brdCompletedAt, setBrdCompletedAt] = useState<string>('');
   // Progress while BRD sections stream in, and sections that could not be generated
   const [brdProgress, setBrdProgress] = useState<{ completed: number; total: number } | null>(null);
   const [brdFailedSections, setBrdFailedSections] = useState<string[]>([]);
@@ -1157,6 +1160,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         setBrdCached(data.cached ?? false);
         setBrdFromEdits(data.from_edits ?? edited);
         setBrdGeneratedAt(data.generated_at ?? '');
+        setBrdCompletedAt(new Date().toISOString());
         setBrdUpdateAvailable(false);
         setBrdLatestCommitInfo(null);
 
@@ -1327,6 +1331,13 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     refContexts.current.set(filePath, { text, ctx });
     return ctx;
   }, [fileContents]);
+
+  // What BRD exports state about the shown BRD (same facts as the panel's labels and banner)
+  const brdExportInfo = useMemo<BrdExportInfo>(() => ({
+    generatedAt: brdGeneratedAt || brdCompletedAt,
+    fromEdits: brdFromEdits,
+    changedOnGitHub: brdUpdateAvailable && brdLatestCommitInfo ? { date: brdLatestCommitInfo.date ?? '' } : null,
+  }), [brdGeneratedAt, brdCompletedAt, brdFromEdits, brdUpdateAvailable, brdLatestCommitInfo]);
 
   const content = fileContents[selectedFile] || '      * File content not available';
   const lines = content.split('\n');
@@ -2184,6 +2195,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         error={brdError}
         data={brdData}
         filePath={brdFilePath}
+        info={brdExportInfo}
       />
     </div>
   );
