@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState, useTransition } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
+import { leaveWithConfirmation } from './unsavedEdits';
 
 export type ProductId = 'demystifier' | 'codeflux' | 'transformer' | 'business-review' | 'rad';
 
@@ -55,9 +56,12 @@ export function useProductNavigation() {
     if (!isProductId(product)) return;
     const href = PRODUCT_ROUTES[product];
     if (href === pathname) return;
-    setTarget(product);
-    startTransition(() => {
-      router.push(href);
+    // A page with edits that would be lost (Business Review) asks first
+    leaveWithConfirmation(() => {
+      setTarget(product);
+      startTransition(() => {
+        router.push(href);
+      });
     });
   }, [router, pathname]);
 

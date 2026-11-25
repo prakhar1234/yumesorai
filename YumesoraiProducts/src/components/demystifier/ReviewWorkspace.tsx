@@ -3,6 +3,7 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { renderReviewMarkdown, reviewMarkdownToPlainText } from './reviewMarkdown';
 import type { BrdExportInfo } from './BrdModal';
+import { leaveWithConfirmation, setLeaveGuard, UnsavedEditsDialog, type UnsavedEdits } from './unsavedEdits';
 import { BrdModal, BrdData } from './BrdModal';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { readSSE } from './sse';
@@ -879,8 +880,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     return () => clearTimeout(timerId);
   }, [brdFilePath, goToLines]);
 
-  // Clear highlights and exit edit mode when selected file changes
-  // (skip clear if the switch was triggered by a BRD line-reference click)
+  // Clear highlights when selected file changes, and reopen the editor if that file has a draft
+  // (skip both if the switch was triggered by a line-reference link, which shows the code)
   useEffect(() => {
     if (brdNavSwitchRef.current) {
       brdNavSwitchRef.current = false;
@@ -889,7 +890,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     }
     setHighlightedLines(null);
     setActiveLineRange(null);
-    setEditMode(false);
+    setEditMode(hasDraftRef.current(selectedFile));
   }, [selectedFile]);
 
   // Overlay review cards (stacked on the editor)
@@ -1319,6 +1320,35 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const isEdited = (path: string) =>
     path in fetchedContents.current && fileContents[path] !== undefined && fileContents[path] !== fetchedContents.current[path];
   const selectedFileEdited = isEdited(selectedFile);
+  // Typed in the editor but not applied (kept when switching files)
+  const hasDraft = (path: string) =>
+    editedContent[path] !== undefined && editedContent[path] !== fileContents[path];
+  const hasDraftRef = useRef(hasDraft);
+  hasDraftRef.current = hasDraft;
+
+  // Edits that exist only in this session. Leaving (Disconnect, switching product) asks first;
+  // closing or reloading the tab gets the browser's leave-page prompt.
+  const draftCount = Object.keys(editedContent).filter(hasDraft).length;
+  const appliedCount = Object.keys(fileContents).filter(isEdited).length;
+  const unsavedRef = useRef<UnsavedEdits>({ drafts: 0, applied: 0 });
+  unsavedRef.current = { drafts: draftCount, applied: appliedCount };
+  const [pendingLeave, setPendingLeave] = useState<{ label: string; leave: () => void; unsaved: UnsavedEdits } | null>(null);
+  useEffect(() => setLeaveGuard((proceed, label) => {
+    const unsaved = unsavedRef.current;
+    if (unsaved.drafts + unsaved.applied === 0) return false;
+    setPendingLeave({ label, leave: proceed, unsaved });
+    return true;
+  }), []);
+  const stayOnPage = useCallback(() => setPendingLeave(null), []);
+  useEffect(() => {
+    if (draftCount + appliedCount === 0) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [draftCount, appliedCount]);
 
   // Built once per file version, for checking review line references
   const refContexts = useRef(new Map<string, { text: string; ctx: RefContext }>());
@@ -1405,7 +1435,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               Repository
             </span>
             <button
-              onClick={onDisconnect}
+              onClick={() => leaveWithConfirmation(onDisconnect, 'Disconnect anyway')}
               className="text-[10px] text-[#5b6577] hover:text-[#9fb0c6] transition-colors"
               style={{ fontFamily: "'IBM Plex Mono', monospace" }}
             >
@@ -1476,6 +1506,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                       {file.name}
                       {isEdited(file.path) && (
                         <span className="ml-1.5 text-[9px] text-[#d29922]" title="Edited in this session (not on GitHub)">edited</span>
+                      )}
+                      {hasDraft(file.path) && (
+                        <span className="ml-1.5 text-[9px] text-[#58b0ff]" title="Unapplied changes: open the file to Apply edits or Discard">draft</span>
                       )}
                     </span>
                     <span
@@ -2197,6 +2230,19 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         filePath={brdFilePath}
         info={brdExportInfo}
       />
+
+      {pendingLeave && (
+        <UnsavedEditsDialog
+          unsaved={pendingLeave.unsaved}
+          leaveLabel={pendingLeave.label}
+          onStay={stayOnPage}
+          onLeave={() => {
+            const { leave } = pendingLeave;
+            setPendingLeave(null);
+            leave();
+          }}
+        />
+      )}
     </div>
   );
 }
