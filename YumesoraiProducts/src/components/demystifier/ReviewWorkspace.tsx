@@ -895,6 +895,14 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
   // Overlay review cards (stacked on the editor)
   const [overlayReviews, setOverlayReviews] = useState<ReviewEntry[]>([]);
+  // Review progress and results float over the code only while the BRD panel hides the
+  // review list; otherwise they appear once, in the side panel, and nothing covers the code.
+  const reviewListVisible = rightPanelMode === 'reviews';
+  const reviewListVisibleRef = useRef(reviewListVisible);
+  reviewListVisibleRef.current = reviewListVisible;
+  useEffect(() => {
+    if (reviewListVisible) setOverlayReviews([]); // now in the list
+  }, [reviewListVisible]);
 
   const dismissOverlayReview = useCallback((id: number) => {
     setOverlayReviews(prev => prev.filter(r => r.id !== id));
@@ -961,7 +969,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       };
 
       // Add to both the overlay stack and the side panel history
-      setOverlayReviews(prev => [entry, ...prev]);
+      if (!reviewListVisibleRef.current) setOverlayReviews(prev => [entry, ...prev]);
       setReviews(prev => [entry, ...prev]);
 
       setSelectedText('');
@@ -1039,7 +1047,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         startLine: action.startLine,
         endLine: action.endLine,
       };
-      setOverlayReviews(prev => [entry, ...prev]);
+      if (!reviewListVisibleRef.current) setOverlayReviews(prev => [entry, ...prev]);
       setReviews(prev => [entry, ...prev]);
     } catch (e) {
       reportReviewError(e, action);
@@ -1843,7 +1851,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         </div>
 
         {/* Overlay review cards — stacked on the editor */}
-        {(overlayReviews.length > 0 || loading || !!error) && (
+        {!reviewListVisible && (overlayReviews.length > 0 || loading || !!error) && (
           <div className="absolute bottom-10 right-4 z-40 flex flex-col-reverse gap-2 max-h-[60%] overflow-y-auto" style={{ width: 340 }}>
             {error && !loading && (
               <div className="shadow-xl rounded-md" style={{ backgroundColor: '#111823' }}>
@@ -1950,8 +1958,6 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               ? hasUnsavedChanges
                 ? 'You have unapplied changes — click Apply edits (this session only) or Discard'
                 : 'Editing — make changes to the code above'
-              : loading
-              ? 'Analyzing selected code...'
               : 'Highlight any section of code, then click "Review" to get a business logic summary'}
           </p>
         </div>
