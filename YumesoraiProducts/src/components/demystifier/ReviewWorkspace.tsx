@@ -1103,13 +1103,14 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
     try {
       // Pre-check: does a cached BRD exist for this file? (Not when regenerating.)
+      // Cache only: GitHub is asked once, after the BRD is shown.
       let hasCachedBrd = false;
       let cachedGeneratedAt = '';
       if (!regenerate) try {
         const checkResp = await fetch('/api/demystifier/program-brd/check-freshness', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath, program_content: programContent }),
+          body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath, program_content: programContent, cache_only: true }),
         });
         if (checkResp.ok) {
           const checkData = await checkResp.json();

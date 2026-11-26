@@ -361,6 +361,8 @@ def check_freshness():
         repo_url (str): The repository URL.
         branch (str): Branch name.
         file_path (str): The source file path.
+        cache_only (bool, optional): Only report whether a cached BRD exists
+            (and when it was generated), without asking GitHub.
 
     Returns:
         JSON with freshness info including timestamps.
@@ -388,6 +390,7 @@ def check_freshness():
         result = check_brd_freshness(
             owner, repo, branch, program_id, file_path=file_path,
             program_content=program_content if isinstance(program_content, str) else None,
+            check_github=data.get("cache_only") is not True,
         )
         return jsonify(result)
     except Exception as e:

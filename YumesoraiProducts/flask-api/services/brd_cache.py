@@ -243,7 +243,7 @@ def _program_change_since(
 
 def check_brd_freshness(
     owner: str, repo: str, branch: str, program_id: str, file_path: str = "",
-    program_content: str | None = None,
+    program_content: str | None = None, check_github: bool = True,
 ) -> dict:
     """Check whether a cached BRD is out of date because **its program** changed.
 
@@ -251,6 +251,9 @@ def check_brd_freshness(
     the repository does not make the BRD stale. If GitHub cannot be asked
     (offline, rate limit, unknown commit), the result is "unknown": no update
     is claimed, so no banner is shown for something that was not checked.
+
+    With ``check_github=False`` only the cache is read (no GitHub call): enough
+    to know whether a cached BRD exists and when it was generated.
 
     Returns a dict with freshness info and timestamps; ``latest_commit_*``
     describe the latest commit that touched the program.
@@ -278,6 +281,9 @@ def check_brd_freshness(
     result["has_cached_brd"] = True
     result["cached_commit_sha"] = cached.get("commit_sha", "")
     result["cached_generated_at"] = cached.get("generated_at", "")
+    if not check_github:
+        result["freshness_unknown"] = True  # not checked
+        return result
 
     path = file_path or cached.get("file_path", "")
     brd_commit = result["cached_commit_sha"]
