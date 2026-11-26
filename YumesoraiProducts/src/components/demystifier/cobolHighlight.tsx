@@ -27,6 +27,19 @@ const ANY_EXEC = /\bEXEC\s+[A-Z]/i;
 // SQL statement words, for a snippet that starts in the middle of an EXEC block
 const SQL_WORDS = /\b(SELECT|INSERT|UPDATE|DELETE|FETCH|DECLARE|INCLUDE|WHERE|VALUES|CURSOR|COMMIT|ROLLBACK)\b|\bINTO\s+:/i;
 
+/**
+ * Lines of a source text, as editors count them: a final line break ends the last
+ * line (no empty extra line), and both \n and \r\n end a line (no stray \r).
+ */
+export function splitLines(text: string): string[] {
+  return text.replace(/\r?\n$/, '').split(/\r?\n/);
+}
+
+/** Number of lines in a source text (0 for an empty one). */
+export function countLines(text: string): number {
+  return text === '' ? 0 : splitLines(text).length;
+}
+
 /** File type from its path: BMS maps, JCL, otherwise COBOL (programs and copybooks). */
 export function codeFileType(path: string): CodeFileType {
   const ext = path.split('.').pop()?.toLowerCase() ?? '';

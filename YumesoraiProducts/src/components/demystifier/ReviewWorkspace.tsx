@@ -6,7 +6,7 @@ import type { BrdExportInfo } from './BrdModal';
 import { leaveWithConfirmation, setLeaveGuard, UnsavedEditsDialog, type UnsavedEdits } from './unsavedEdits';
 import { BrdModal, BrdData } from './BrdModal';
 import { SelectionCard, DragLoupe, type SelectionPopup } from './SelectionMagnifier';
-import { codeFileType, highlightLines, lineColours } from './cobolHighlight';
+import { codeFileType, countLines, highlightLines, lineColours, splitLines } from './cobolHighlight';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { readSSE } from './sse';
 import { useTestingMode } from './TestingModeContext';
@@ -259,7 +259,7 @@ interface RefContext {
 
 /** Paragraph/section labels: a name ending in '.' in Area A (fixed format) or at column 1 (free format). */
 function buildRefContext(content: string): RefContext {
-  const lines = content.split('\n');
+  const lines = splitLines(content);
   const labels = new Set<string>();
   const label = /^([A-Z0-9][A-Z0-9-]*)(?:\s+SECTION)?\s*\.\s*$/i;
   for (const line of lines) {
@@ -557,7 +557,7 @@ function buildFileTree(sources: SourceFile[]): FolderEntry[] {
     folders.get(dir)!.push({
       name: src.path.split('/').pop() || src.name,
       path: src.path,
-      loc: src.content.split('\n').length,
+      loc: countLines(src.content),
       type: fileType,
     });
   }
@@ -964,7 +964,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     }
     const startLine = selectedLineRange.start;
     const endLine = selectedLineRange.end;
-    const fileLines = (fileContents[selectedFile] ?? '').split('\n');
+    const fileLines = splitLines(fileContents[selectedFile] ?? '');
     const snippet = fileLines.slice(startLine - 1, endLine).join('\n');
     if (!snippet.trim()) return;
 
@@ -1457,14 +1457,14 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   }, [editMode]);
 
   const content = fileContents[selectedFile] || '      * File content not available';
-  const lines = content.split('\n');
+  const lines = splitLines(content);
   // Colours for the whole file (SQL blocks span lines; comments depend on the file type)
   const lineHighlights = useMemo(
-    () => highlightLines(content.split('\n'), codeFileType(selectedFile)),
+    () => highlightLines(splitLines(content), codeFileType(selectedFile)),
     [content, selectedFile],
   );
   const lineColourList = useMemo(
-    () => lineColours(content.split('\n'), codeFileType(selectedFile)),
+    () => lineColours(splitLines(content), codeFileType(selectedFile)),
     [content, selectedFile],
   );
   const colourOfLine = useCallback(
@@ -1923,7 +1923,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               {reviewButtonPos && selectedLineRange && (
                 <SelectionCard
                   containerRef={editorScrollRef}
-                  lines={(fileContents[selectedFile] ?? '').split('\n').slice(selectedLineRange.start - 1, selectedLineRange.end)}
+                  lines={splitLines(fileContents[selectedFile] ?? '').slice(selectedLineRange.start - 1, selectedLineRange.end)}
                   startLine={selectedLineRange.start}
                   popup={reviewButtonPos}
                   loading={loading}

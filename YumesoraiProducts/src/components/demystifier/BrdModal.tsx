@@ -2,7 +2,7 @@
 
 import { useEffect, useCallback, useState } from 'react';
 import { jsPDF } from 'jspdf';
-import { highlightLines } from './cobolHighlight';
+import { highlightLines, splitLines } from './cobolHighlight';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -175,7 +175,7 @@ function CodeTraceBlock({ codeRef }: { codeRef: CodeReference }) {
         className="bg-[#080c12] border border-[#1e2736] rounded p-3 overflow-x-auto text-[11px] leading-[1.6]"
         style={{ fontFamily: "'IBM Plex Mono', monospace" }}
       >
-        {highlightLines(codeRef.snippet.split('\n'), 'cobol').map((line, i) => (
+        {highlightLines(splitLines(codeRef.snippet), 'cobol').map((line, i) => (
           <div key={i}>{line}</div>
         ))}
       </pre>
