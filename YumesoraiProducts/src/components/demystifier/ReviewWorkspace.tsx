@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
 import { renderReviewMarkdown, reviewMarkdownToPlainText } from './reviewMarkdown';
 import type { BrdExportInfo } from './BrdModal';
 import { leaveWithConfirmation, setLeaveGuard, UnsavedEditsDialog, type UnsavedEdits } from './unsavedEdits';
@@ -1369,6 +1369,47 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     changedOnGitHub: brdUpdateAvailable && brdLatestCommitInfo ? { date: brdLatestCommitInfo.date ?? '' } : null,
   }), [brdGeneratedAt, brdCompletedAt, brdFromEdits, brdUpdateAvailable, brdLatestCommitInfo]);
 
+  // Each file's scroll position this session (code view and editor). A file opened for the
+  // first time starts at the top; returning restores it. Restored before paint; link jumps
+  // scroll afterwards (pendingScroll effect), so they still land on their lines.
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const scrollPositions = useRef(new Map<string, { view?: [number, number]; edit?: [number, number] }>());
+  // The file whose position scroll events belong to (set before restoring, so a scroll
+  // event caused by switching files is never saved under the previous file)
+  const scrollFileRef = useRef(selectedFile);
+  const rememberScroll = (mode: 'view' | 'edit', el: HTMLElement) => {
+    const saved = scrollPositions.current.get(scrollFileRef.current) ?? {};
+    saved[mode] = [el.scrollTop, el.scrollLeft];
+    scrollPositions.current.set(scrollFileRef.current, saved);
+  };
+  useLayoutEffect(() => {
+    scrollFileRef.current = selectedFile;
+    const saved = scrollPositions.current.get(selectedFile);
+    const box = codeRef.current?.parentElement;
+    if (!editMode && box) {
+      const [top, left] = saved?.view ?? [0, 0];
+      box.scrollTop = top;
+      box.scrollLeft = left;
+    }
+    const editor = editorRef.current;
+    if (editMode && editor) {
+      const [top, left] = saved?.edit ?? [0, 0];
+      editor.scrollTop = top;
+      editor.scrollLeft = left;
+    }
+  }, [selectedFile, editMode]);
+  useEffect(() => {
+    const box = codeRef.current?.parentElement;
+    if (editMode || !box) return;
+    const save = () => {
+      const saved = scrollPositions.current.get(scrollFileRef.current) ?? {};
+      saved.view = [box.scrollTop, box.scrollLeft];
+      scrollPositions.current.set(scrollFileRef.current, saved);
+    };
+    box.addEventListener('scroll', save, { passive: true });
+    return () => box.removeEventListener('scroll', save);
+  }, [editMode]);
+
   const content = fileContents[selectedFile] || '      * File content not available';
   const lines = content.split('\n');
   const fileEntry = fileTree.flatMap(f => f.children).find(f => f.path === selectedFile);
@@ -1720,6 +1761,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         <div className="flex-1 overflow-auto bg-[#0a0e14] relative">
           {editMode ? (
             <textarea
+              ref={editorRef}
+              onScroll={(e) => rememberScroll('edit', e.currentTarget)}
               value={editedContent[selectedFile] ?? content}
               onChange={(e) => setEditedContent(prev => ({ ...prev, [selectedFile]: e.target.value }))}
               className="w-full h-full bg-[#0a0e14] text-[#9fb0c6] text-[12px] leading-[1.6] p-0 pl-14 resize-none outline-none border-none"
