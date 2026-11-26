@@ -228,7 +228,7 @@ function renderValue(value: unknown): JSX.Element {
   // Traceable items array (new structured format)
   if (isTraceableArray(value)) {
     return (
-      <ul className="list-disc list-inside space-y-2">
+      <ul className="list-disc pl-5 space-y-2">
         {value.map((item, i) => (
           <TraceableItem key={i} item={item} index={i} />
         ))}
@@ -239,15 +239,15 @@ function renderValue(value: unknown): JSX.Element {
   // Plain array (backward compatibility)
   if (Array.isArray(value)) {
     return (
-      <ul className="list-disc list-inside space-y-1">
+      <ul className="list-disc pl-5 space-y-1">
         {value.map((item, i) => (
-          <li key={i} className="text-[12px] text-[#dbe4f0] leading-relaxed">
-            {typeof item === 'string'
-              ? item
-              : isTraceableItem(item)
-                ? <TraceableItem item={item} index={i} />
-                : JSON.stringify(item)}
-          </li>
+          isTraceableItem(item)
+            ? <TraceableItem key={i} item={item} index={i} />
+            : (
+              <li key={i} className="text-[12px] text-[#dbe4f0] leading-relaxed">
+                {typeof item === 'string' ? item : JSON.stringify(item)}
+              </li>
+            )
         ))}
       </ul>
     );
