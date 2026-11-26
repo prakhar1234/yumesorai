@@ -601,6 +601,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [fileContents, setFileContents] = useState<Record<string, string>>(initialFileContents);
   // The commit the workspace's code comes from; moves forward after "Fetch & Regenerate".
   const [currentCommitSha, setCurrentCommitSha] = useState(commitSha);
+  // Its date, and whether the code came from the local copy (also updated by "Fetch & Regenerate")
+  const [currentCommitDate, setCurrentCommitDate] = useState(commitDate);
+  const [sourcesFromCache, setSourcesFromCache] = useState(initialCached);
   // Code as last fetched from GitHub, so files saved in Edit mode can be told apart.
   const fetchedContents = useRef<Record<string, string>>(initialFileContents);
 
@@ -1305,6 +1308,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
       setFileContents(merged);
       setCurrentCommitSha(latestCommit);
+      setCurrentCommitDate(typeof data.commit_date === 'string' ? data.commit_date : '');
+      setSourcesFromCache(data.cached === true);
       setBrdUpdateAvailable(false);
       setBrdLatestCommitInfo(null);
       setBrdFetching(false);
@@ -1546,24 +1551,36 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           <div className="flex items-center gap-1.5 mt-1 flex-wrap">
             <span
               className={`inline-block text-[9px] px-1.5 py-0.5 rounded ${
-                initialCached
+                sourcesFromCache
                   ? 'text-[#45c4b0] bg-[#45c4b018]'
                   : 'text-[#58b0ff] bg-[#58b0ff18]'
               }`}
               style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+              title={sourcesFromCache
+                ? 'Loaded from the local copy; GitHub has no newer commit'
+                : 'Just downloaded from GitHub'}
             >
-              {initialCached ? 'Cached' : 'Fresh'}
+              {sourcesFromCache ? 'Cached' : 'Fresh'}
             </span>
-            {commitDate && (
+            {currentCommitDate && !Number.isNaN(new Date(currentCommitDate).getTime()) ? (
               <span
                 className="text-[9px] text-[#5b6577]"
                 style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-                title={`Last commit: ${new Date(commitDate).toLocaleString()}`}
+                title={`Last commit: ${new Date(currentCommitDate).toLocaleString()}${
+                  currentCommitSha && currentCommitSha !== 'unknown' ? ` (${currentCommitSha.slice(0, 7)})` : ''
+                }`}
               >
-                {new Date(commitDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}{', '}
-                {new Date(commitDate).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                Last commit {new Date(currentCommitDate).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
               </span>
-            )}
+            ) : currentCommitSha && currentCommitSha !== 'unknown' ? (
+              <span
+                className="text-[9px] text-[#5b6577]"
+                style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                title={`Last commit ${currentCommitSha} (date not recorded)`}
+              >
+                Commit {currentCommitSha.slice(0, 7)}
+              </span>
+            ) : null}
           </div>
         </div>
 
