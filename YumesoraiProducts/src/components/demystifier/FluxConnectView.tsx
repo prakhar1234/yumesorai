@@ -215,8 +215,8 @@ export function FluxConnectView({ onConnect }: FluxConnectViewProps) {
   }, [repoInput, selectedBranch, onConnect]);
 
   return (
-    <div className="flex-1 flex items-center justify-center overflow-auto p-8">
-      <div className="w-full max-w-2xl">
+    <div className="flex-1 flex overflow-auto p-8">
+      <div className="w-full max-w-2xl m-auto">
         {/* Header */}
         <div className="text-center mb-10">
           <h1
