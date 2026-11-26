@@ -452,7 +452,7 @@ function ReviewCard({ review, onDismiss, onHighlightLines, refContext, onRegener
       {/* Snippet */}
       <div className="bg-[#111823] border border-[#232c3c] rounded-md p-2 mb-2">
         <pre
-          className={`text-[10px] text-[#7a869a] whitespace-pre-wrap break-all ${expanded ? 'max-h-none' : 'max-h-12 overflow-hidden'}`}
+          className={`text-[10px] text-[#7a869a] whitespace-pre ${expanded ? 'max-h-none overflow-x-auto' : 'max-h-12 overflow-hidden'}`}
           style={{ fontFamily: "'IBM Plex Mono', monospace" }}
         >
           {expanded ? review.snippet : review.snippet.slice(0, 150)}{!expanded && review.snippet.length > 150 ? '...' : ''}
@@ -1876,7 +1876,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 {streamingText ? (
                   <StreamingText text={streamingText} className="text-[11px] text-[#c9d4e3] leading-relaxed max-h-48" />
                 ) : (
-                  <pre className="text-[10px] text-[#5b6577] whitespace-pre-wrap break-all max-h-12 overflow-hidden">
+                  <pre className="text-[10px] text-[#5b6577] whitespace-pre max-h-12 overflow-hidden">
                     {selectedText.slice(0, 150)}{selectedText.length > 150 ? '...' : ''}
                   </pre>
                 )}
@@ -1918,7 +1918,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 </div>
                 <div className="px-3 pb-1">
                   <div className="bg-[#0a0e14] border border-[#1e2736] rounded p-1.5 mb-1.5">
-                    <pre className="text-[9px] text-[#7a869a] whitespace-pre-wrap break-all max-h-10 overflow-hidden">
+                    <pre className="text-[9px] text-[#7a869a] whitespace-pre max-h-10 overflow-hidden">
                       {review.snippet.slice(0, 120)}{review.snippet.length > 120 ? '...' : ''}
                     </pre>
                   </div>
@@ -2220,7 +2220,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                   <StreamingText text={streamingText} className="text-[12px] text-[#c9d4e3] leading-relaxed max-h-80" />
                 ) : (
                   <div className="bg-[#111823] border border-[#232c3c] rounded-md p-2 mb-2">
-                    <pre className="text-[10px] text-[#5b6577] whitespace-pre-wrap break-all max-h-16 overflow-hidden" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                    <pre className="text-[10px] text-[#5b6577] whitespace-pre max-h-16 overflow-hidden" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
                       {selectedText.slice(0, 200)}{selectedText.length > 200 ? '...' : ''}
                     </pre>
                   </div>
