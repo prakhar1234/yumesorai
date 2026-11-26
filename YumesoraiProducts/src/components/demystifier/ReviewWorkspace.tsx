@@ -5,6 +5,7 @@ import { renderReviewMarkdown, reviewMarkdownToPlainText } from './reviewMarkdow
 import type { BrdExportInfo } from './BrdModal';
 import { leaveWithConfirmation, setLeaveGuard, UnsavedEditsDialog, type UnsavedEdits } from './unsavedEdits';
 import { BrdModal, BrdData } from './BrdModal';
+import { codeFileType, highlightLines } from './cobolHighlight';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { readSSE } from './sse';
 import { useTestingMode } from './TestingModeContext';
@@ -569,35 +570,8 @@ function buildFileTree(sources: SourceFile[]): FolderEntry[] {
 }
 
 // ---------------------------------------------------------------------------
-// Syntax highlighting
+// Syntax highlighting: cobolHighlight.tsx (colours whole files, see lineHighlights)
 // ---------------------------------------------------------------------------
-function highlightCobolLine(line: string): JSX.Element {
-  const trimmed = line.trimStart();
-
-  if (line.length >= 7 && line[6] === '*') {
-    return <span style={{ color: '#57634f' }}>{line}</span>;
-  }
-  if (trimmed.startsWith('//')) {
-    return <span style={{ color: '#c9a56a' }}>{line}</span>;
-  }
-  if (trimmed.includes('EXEC SQL') || trimmed.includes('END-EXEC') ||
-      trimmed.includes('INSERT INTO') || trimmed.includes('UPDATE ') ||
-      trimmed.includes('SELECT ') || trimmed.includes('DELETE ') ||
-      trimmed.includes('VALUES') || trimmed.includes('WHERE ') ||
-      trimmed.includes('SET ') || trimmed.includes('INTO :') ||
-      trimmed.includes('FROM ')) {
-    return <span style={{ color: '#58b0ff' }}>{line}</span>;
-  }
-  if (trimmed.includes('ANBX') || trimmed.includes("CALL 'ANBX")) {
-    return <span style={{ color: '#d29922' }}>{line}</span>;
-  }
-  if (trimmed.includes('DIVISION') || trimmed.includes('SECTION') ||
-      trimmed.startsWith('COPY ') || trimmed.includes('PROGRAM-ID') ||
-      trimmed.includes('EXEC CICS')) {
-    return <span style={{ color: '#7de0cf' }}>{line}</span>;
-  }
-  return <span style={{ color: '#9fb0c6' }}>{line}</span>;
-}
 
 interface ReviewWorkspaceProps {
   repoUrl: string;
@@ -1421,6 +1395,11 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
   const content = fileContents[selectedFile] || '      * File content not available';
   const lines = content.split('\n');
+  // Colours for the whole file (SQL blocks span lines; comments depend on the file type)
+  const lineHighlights = useMemo(
+    () => highlightLines(content.split('\n'), codeFileType(selectedFile)),
+    [content, selectedFile],
+  );
   const fileEntry = fileTree.flatMap(f => f.children).find(f => f.path === selectedFile);
 
   // Compute search matches (line numbers that contain the query)
@@ -1825,7 +1804,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                         >
                           {lineNum}
                         </span>
-                        {highlightCobolLine(line)}
+                        {lineHighlights[i]}
                       </div>
                     );
                   })}

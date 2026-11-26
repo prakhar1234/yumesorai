@@ -2,6 +2,7 @@
 
 import { useEffect, useCallback, useState } from 'react';
 import { jsPDF } from 'jspdf';
+import { highlightLines } from './cobolHighlight';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -104,37 +105,6 @@ export function formatSectionKey(key: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// COBOL syntax highlighting (local copy — same logic as ReviewWorkspace)
-// ---------------------------------------------------------------------------
-function highlightCobolLine(line: string): JSX.Element {
-  const trimmed = line.trimStart();
-
-  if (line.length >= 7 && line[6] === '*') {
-    return <span style={{ color: '#57634f' }}>{line}</span>;
-  }
-  if (trimmed.startsWith('//')) {
-    return <span style={{ color: '#c9a56a' }}>{line}</span>;
-  }
-  if (trimmed.includes('EXEC SQL') || trimmed.includes('END-EXEC') ||
-      trimmed.includes('INSERT INTO') || trimmed.includes('UPDATE ') ||
-      trimmed.includes('SELECT ') || trimmed.includes('DELETE ') ||
-      trimmed.includes('VALUES') || trimmed.includes('WHERE ') ||
-      trimmed.includes('SET ') || trimmed.includes('INTO :') ||
-      trimmed.includes('FROM ')) {
-    return <span style={{ color: '#58b0ff' }}>{line}</span>;
-  }
-  if (trimmed.includes('ANBX') || trimmed.includes("CALL 'ANBX")) {
-    return <span style={{ color: '#d29922' }}>{line}</span>;
-  }
-  if (trimmed.includes('DIVISION') || trimmed.includes('SECTION') ||
-      trimmed.startsWith('COPY ') || trimmed.includes('PROGRAM-ID') ||
-      trimmed.includes('EXEC CICS')) {
-    return <span style={{ color: '#7de0cf' }}>{line}</span>;
-  }
-  return <span style={{ color: '#9fb0c6' }}>{line}</span>;
-}
-
-// ---------------------------------------------------------------------------
 // Type guard for traceable items
 // ---------------------------------------------------------------------------
 export function isTraceableItem(item: unknown): item is TraceableItemData {
@@ -205,8 +175,8 @@ function CodeTraceBlock({ codeRef }: { codeRef: CodeReference }) {
         className="bg-[#080c12] border border-[#1e2736] rounded p-3 overflow-x-auto text-[11px] leading-[1.6]"
         style={{ fontFamily: "'IBM Plex Mono', monospace" }}
       >
-        {codeRef.snippet.split('\n').map((line, i) => (
-          <div key={i}>{highlightCobolLine(line)}</div>
+        {highlightLines(codeRef.snippet.split('\n'), 'cobol').map((line, i) => (
+          <div key={i}>{line}</div>
         ))}
       </pre>
     </div>
