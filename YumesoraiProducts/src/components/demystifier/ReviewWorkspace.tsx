@@ -5,7 +5,8 @@ import { renderReviewMarkdown, reviewMarkdownToPlainText } from './reviewMarkdow
 import type { BrdExportInfo } from './BrdModal';
 import { leaveWithConfirmation, setLeaveGuard, UnsavedEditsDialog, type UnsavedEdits } from './unsavedEdits';
 import { BrdModal, BrdData } from './BrdModal';
-import { codeFileType, highlightLines } from './cobolHighlight';
+import { SelectionCard, DragLoupe, type SelectionPopup } from './SelectionMagnifier';
+import { codeFileType, highlightLines, lineColours } from './cobolHighlight';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
 import { readSSE } from './sse';
 import { useTestingMode } from './TestingModeContext';
@@ -611,11 +612,16 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   );
   const [selectedText, setSelectedText] = useState('');
   const [selectedLineRange, setSelectedLineRange] = useState<{ start: number; end: number } | null>(null);
-  const [reviewButtonPos, setReviewButtonPos] = useState<{ top: number; left: number } | null>(null);
+  // Latest selection, readable from async handlers (e.g. when a review finishes)
+  const selectedLineRangeRef = useRef<{ start: number; end: number } | null>(null);
+  useEffect(() => { selectedLineRangeRef.current = selectedLineRange; }, [selectedLineRange]);
+  // Where the current selection is (drives the magnified selection card)
+  const [reviewButtonPos, setReviewButtonPos] = useState<SelectionPopup | null>(null);
   const [reviews, setReviews] = useState<ReviewEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const codeRef = useRef<HTMLPreElement>(null);
+  const editorScrollRef = useRef<HTMLDivElement>(null);
   const nextId = useRef(1);
 
   // BRD state
@@ -723,72 +729,117 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     });
   }, []);
 
-  // Handle text selection in the code viewer
-  const handleMouseUp = useCallback(() => {
+  const clearSelectionState = useCallback(() => {
+    setSelectedText('');
+    setSelectedLineRange(null);
+    setReviewButtonPos(null);
+  }, []);
+
+  // Read the current text selection and turn it into a code line range.
+  // Works wherever the mouse is released (the selection may run past the code
+  // and is trimmed to it); a line counts only when part of its code (not its
+  // line-number gutter) is selected, so a triple-click selects exactly 1 line.
+  const readSelection = useCallback(() => {
+    const pre = codeRef.current;
+    const container = pre?.parentElement;
     const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.toString().trim()) {
-      setSelectedText('');
-      setSelectedLineRange(null);
-      setReviewButtonPos(null);
+    if (!pre || !container || !selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      clearSelectionState();
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    if (!range.intersectsNode(pre)) {
+      clearSelectionState();
       return;
     }
 
-    const text = selection.toString().trim();
-    if (text.length < 5) {
-      setSelectedText('');
-      setSelectedLineRange(null);
-      setReviewButtonPos(null);
+    // The part of the selection inside one line's code span
+    const codeRangeIn = (lineEl: Element): Range | null => {
+      const code = lineEl.lastElementChild;
+      if (!code) return null;
+      const r = document.createRange();
+      r.selectNodeContents(code);
+      if (range.compareBoundaryPoints(Range.START_TO_START, r) > 0) r.setStart(range.startContainer, range.startOffset);
+      if (range.compareBoundaryPoints(Range.END_TO_END, r) < 0) r.setEnd(range.endContainer, range.endOffset);
+      return r.collapsed ? null : r;
+    };
+
+    const hit = Array.from(pre.querySelectorAll<HTMLElement>('[data-line]')).filter(el => range.intersectsNode(el));
+    let first = 0;
+    let last = hit.length - 1;
+    while (first <= last && !codeRangeIn(hit[first])) first++;
+    while (last >= first && !codeRangeIn(hit[last])) last--;
+    if (first > last) {
+      clearSelectionState();
       return;
     }
+    const lines = hit.slice(first, last + 1);
+    const text = lines.map(el => codeRangeIn(el)?.toString() ?? '').join('\n');
+    if (!text.trim()) {
+      clearSelectionState();
+      return;
+    }
+    const startLine = Number(lines[0].dataset.line);
+    const endLine = Number(lines[lines.length - 1].dataset.line);
+
+    // Where the mouse was released: end of a downward selection, start of an
+    // upward one. The magnified card is placed next to it.
+    const backward =
+      selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
+    const firstRange = codeRangeIn(lines[0]);
+    const lastRange = codeRangeIn(lines[lines.length - 1]);
+    const edgeRange = backward ? firstRange : lastRange;
+    const edgeRects = edgeRange?.getClientRects();
+    const box = container.getBoundingClientRect();
+    const edgeRect = edgeRects && edgeRects.length > 0
+      ? (backward ? edgeRects[0] : edgeRects[edgeRects.length - 1])
+      : (backward ? lines[0] : lines[lines.length - 1]).getBoundingClientRect();
+    const x = (backward ? edgeRect.left : edgeRect.right) - box.left + container.scrollLeft;
+    const selTop = lines[0].getBoundingClientRect().top - box.top + container.scrollTop;
+    const selBottom = lines[lines.length - 1].getBoundingClientRect().bottom - box.top + container.scrollTop;
+
+    // Selected columns on the first and last line (to highlight exactly what is selected)
+    const colOf = (lineEl: Element, node: Node, offset: number) => {
+      const r = document.createRange();
+      r.selectNodeContents(lineEl.lastElementChild as Node);
+      r.setEnd(node, offset);
+      return r.toString().length;
+    };
+    const startCol = firstRange ? colOf(lines[0], firstRange.startContainer, firstRange.startOffset) : 0;
+    const endCol = lastRange ? colOf(lines[lines.length - 1], lastRange.endContainer, lastRange.endOffset) : 0;
 
     setSelectedText(text);
+    setSelectedLineRange({ start: startLine, end: endLine });
+    setReviewButtonPos({ selTop, selBottom, x, startCol, endCol });
+  }, [clearSelectionState]);
 
-    // Extract actual line numbers from the DOM using data-line attributes
-    const range = selection.getRangeAt(0);
-    const findLineNum = (node: Node | null): number | null => {
-      let el = node instanceof HTMLElement ? node : node?.parentElement;
-      while (el) {
-        const attr = el.getAttribute('data-line');
-        if (attr) return parseInt(attr, 10);
-        el = el.parentElement;
-      }
-      return null;
-    };
-    const anchorLine = findLineNum(selection.anchorNode);
-    const focusLine = findLineNum(selection.focusNode);
-    if (anchorLine && focusLine) {
-      const start = Math.min(anchorLine, focusLine);
-      const end = Math.max(anchorLine, focusLine);
-      setSelectedLineRange({ start, end });
-    } else {
-      setSelectedLineRange(null);
-    }
-
-    // Position the floating button near the end of the selection.
-    const rect = range.getBoundingClientRect();
-    const container = codeRef.current?.parentElement;
-    const containerRect = container?.getBoundingClientRect();
-    if (containerRect && container) {
-      setReviewButtonPos({
-        top: rect.bottom - containerRect.top + container.scrollTop + 4,
-        left: rect.right - containerRect.left - 40,
-      });
-    }
-  }, []);
-
-  // Clear selection when clicking outside
+  // Re-read the selection whenever a mouse button or a selection key is
+  // released anywhere on the page (drags often end outside the code area).
   useEffect(() => {
-    const handleClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (target.closest('[data-review-button]')) return;
-      // Don't clear if selecting text
-      const selection = window.getSelection();
-      if (selection && !selection.isCollapsed) return;
-      setReviewButtonPos(null);
+    const isReviewAction = (target: EventTarget | null) =>
+      target instanceof Element && target.closest('[data-review-action]') !== null;
+    const onMouseUp = (e: MouseEvent) => {
+      if (isReviewAction(e.target)) return; // pressing a Review button keeps the selection
+      requestAnimationFrame(readSelection); // let the browser finish the selection first
     };
-    document.addEventListener('click', handleClick);
-    return () => document.removeEventListener('click', handleClick);
-  }, []);
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.shiftKey || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a')) {
+        requestAnimationFrame(readSelection);
+      }
+    };
+    // Starting a new selection in the code hides the previous magnified card.
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 0 && codeRef.current?.contains(e.target as Node)) setReviewButtonPos(null);
+    };
+    document.addEventListener('mouseup', onMouseUp);
+    document.addEventListener('keyup', onKeyUp);
+    document.addEventListener('mousedown', onMouseDown);
+    return () => {
+      document.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('keyup', onKeyUp);
+      document.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [readSelection]);
 
   // Ctrl+F / Cmd+F to open search
   useEffect(() => {
@@ -946,9 +997,16 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
       if (!reviewListVisibleRef.current) setOverlayReviews(prev => [entry, ...prev]);
       setReviews(prev => [entry, ...prev]);
 
-      setSelectedText('');
-      setSelectedLineRange(null);
-      window.getSelection()?.removeAllRanges();
+      // Clear the reviewed selection, but keep a newer one the user made while
+      // this review was running so it can be reviewed next.
+      const current = selectedLineRangeRef.current;
+      const selectedOtherLines = current !== null && (current.start !== startLine || current.end !== endLine);
+      if (!selectedOtherLines) {
+        setSelectedText('');
+        setSelectedLineRange(null);
+        setReviewButtonPos(null);
+        window.getSelection()?.removeAllRanges();
+      }
     } catch (e) {
       reportReviewError(e, { kind: 'review', snippet, filePath: selectedFile, startLine, endLine });
     } finally {
@@ -1400,6 +1458,14 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     () => highlightLines(content.split('\n'), codeFileType(selectedFile)),
     [content, selectedFile],
   );
+  const lineColourList = useMemo(
+    () => lineColours(content.split('\n'), codeFileType(selectedFile)),
+    [content, selectedFile],
+  );
+  const colourOfLine = useCallback(
+    (_text: string, lineNumber: number) => lineColourList[lineNumber - 1] ?? lineColourList[0] ?? '#9fb0c6',
+    [lineColourList],
+  );
   const fileEntry = fileTree.flatMap(f => f.children).find(f => f.path === selectedFile);
 
   // Compute search matches (line numbers that contain the query)
@@ -1653,9 +1719,35 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               </>
             ) : (
               <>
-                <span className="text-[10px] text-[#5b6577]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                  Select code to review
-                </span>
+                {/* Always-visible Review action: enabled while lines are selected */}
+                {loading ? (
+                  <button
+                    data-review-action
+                    disabled
+                    className="text-[10px] px-2.5 py-0.5 rounded text-[#7a869a] bg-[#1e2736] cursor-not-allowed"
+                    style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                    title="A review is in progress"
+                  >
+                    Analyzing…
+                  </button>
+                ) : selectedLineRange ? (
+                  <button
+                    data-review-action
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => handleReview()}
+                    className="text-[10px] px-2.5 py-0.5 rounded font-semibold text-[#0a0e14] bg-[#45c4b0] hover:bg-[#3aad9c] transition-colors"
+                    style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                    title="Get a business logic summary of the selected lines"
+                  >
+                    {selectedLineRange.start === selectedLineRange.end
+                      ? `Review line ${selectedLineRange.start}`
+                      : `Review lines ${selectedLineRange.start}–${selectedLineRange.end}`}
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-[#5b6577]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                    Select code to review
+                  </span>
+                )}
                 {fileEntry?.type === 'cbl' && (
                   <button
                     onClick={() => handleGenerateBrd(selectedFile)}
@@ -1746,7 +1838,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           </div>
         )}
 
-        <div className="flex-1 overflow-auto bg-[#0a0e14] relative">
+        <div ref={editorScrollRef} className="flex-1 overflow-auto bg-[#0a0e14] relative">
           {editMode ? (
             <textarea
               ref={editorRef}
@@ -1763,7 +1855,6 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 ref={codeRef}
                 className="text-[12px] leading-[1.6] relative"
                 style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-                onMouseUp={handleMouseUp}
               >
                 <code>
                   {lines.map((line, i) => {
@@ -1811,21 +1902,21 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 </code>
               </pre>
 
-              {/* Floating Review button */}
-              {reviewButtonPos && !loading && (
-                <button
-                  data-review-button
-                  onClick={handleReview}
-                  className="absolute z-30 px-3 py-1.5 bg-[#45c4b0] hover:bg-[#3aad9c] text-[#0a0e14] font-semibold text-[11px] rounded-md shadow-lg transition-colors"
-                  style={{
-                    top: reviewButtonPos.top,
-                    left: Math.max(0, reviewButtonPos.left),
-                    fontFamily: "'IBM Plex Mono', monospace",
-                  }}
-                >
-                  Review
-                </button>
+              {/* Magnified view of the selection, with the Review action */}
+              {reviewButtonPos && selectedLineRange && (
+                <SelectionCard
+                  containerRef={editorScrollRef}
+                  lines={(fileContents[selectedFile] ?? '').split('\n').slice(selectedLineRange.start - 1, selectedLineRange.end)}
+                  startLine={selectedLineRange.start}
+                  popup={reviewButtonPos}
+                  loading={loading}
+                  onReview={() => handleReview()}
+                  onClose={() => { window.getSelection()?.removeAllRanges(); clearSelectionState(); }}
+                  colorFor={colourOfLine}
+                />
               )}
+              {/* Magnifier that follows the mouse while a selection is being dragged */}
+              <DragLoupe preRef={codeRef} colorFor={colourOfLine} />
             </>
           )}
         </div>

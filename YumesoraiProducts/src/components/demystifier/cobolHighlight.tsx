@@ -94,6 +94,11 @@ export function classifyLines(lines: string[], type: CodeFileType): LineKind[] {
   });
 }
 
+/** The colour of each line (e.g. for the selection magnifier). */
+export function lineColours(lines: string[], type: CodeFileType): string[] {
+  return classifyLines(lines, type).map(kind => COLOURS[kind]);
+}
+
 /** One coloured element per line. */
 export function highlightLines(lines: string[], type: CodeFileType): JSX.Element[] {
   return classifyLines(lines, type).map((kind, i) => (
