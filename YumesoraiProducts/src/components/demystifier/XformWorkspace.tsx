@@ -451,7 +451,11 @@ export function XformWorkspace({
         }),
         signal,
       });
-      if (!resp.ok) return emptyResult(program, 'failed', transformFailureMessage(resp.status));
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => null);
+        const message = err && err.code && typeof err.error === 'string' ? err.error : transformFailureMessage(resp.status);
+        return emptyResult(program, 'failed', message);
+      }
 
       const data = await resp.json();
       const modernSrc = data.modern_source || '';
@@ -744,7 +748,7 @@ export function XformWorkspace({
         }));
       }
     }
-  }, [activeTab, results, programs, targetLang, targetDb]);
+  }, [activeTab, results, programs, targetLang, targetDb, testingMode]);
 
   // Cleanup loop abort on unmount
   useEffect(() => {
@@ -825,7 +829,8 @@ export function XformWorkspace({
         }),
       });
       if (!res.ok) {
-        throw new Error(`API returned ${res.status}`);
+        const err = await res.json().catch(() => null);
+        throw new Error(err && typeof err.error === 'string' ? err.error : `Performance analysis failed (server error ${res.status}).`);
       }
       const data: PerfData = await res.json();
       setPerfData(data);
@@ -835,7 +840,7 @@ export function XformWorkspace({
     } finally {
       setPerfLoading(false);
     }
-  }, [activeTab, results, programs, langLabel]);
+  }, [activeTab, results, programs, langLabel, testingMode]);
 
   /* ---------- Execution benchmark ---------- */
 
@@ -1721,7 +1726,7 @@ function LoopEventRow({ event, langLabel }: { event: LoopEvent; langLabel: strin
 
   const step = event.step || '';
   const icon = stepIcons[step] || '\u2022';
-  const color = stepColors[step] || '#9fb0c6';
+  const color = event.type === 'error' ? '#f87171' : (stepColors[step] || '#9fb0c6');
 
   return (
     <div>

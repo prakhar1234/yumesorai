@@ -9,6 +9,8 @@ import time
 from flask import Blueprint, jsonify, request
 
 from services.code_runner import CobolRunner, get_runner
+from services.transform_errors import RUNTIME_UNAVAILABLE
+from services.user_errors import user_error
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,8 @@ def perf_benchmark():
     try:
         # ---- Build phase ----
         cobol_build = cobol_runner.build(cobol_source, cobol_dir)
+        if cobol_build.environment_missing:
+            return jsonify(RUNTIME_UNAVAILABLE), 503
         if not cobol_build.success:
             return jsonify({
                 "error": "COBOL build failed",
@@ -75,6 +79,8 @@ def perf_benchmark():
             }), 422
 
         modern_build = modern_runner.build(modern_source, modern_dir)
+        if modern_build.environment_missing:
+            return jsonify(RUNTIME_UNAVAILABLE), 503
         if not modern_build.success:
             return jsonify({
                 "error": "Modern build failed",
@@ -134,8 +140,8 @@ def perf_benchmark():
         })
 
     except Exception as e:
-        logger.error("Benchmark error: %s", e, exc_info=True)
-        return jsonify({"error": f"Benchmark failed: {str(e)}"}), 500
+        payload, status = user_error(e, "Benchmark")
+        return jsonify(payload), status
 
     finally:
         shutil.rmtree(cobol_dir, ignore_errors=True)

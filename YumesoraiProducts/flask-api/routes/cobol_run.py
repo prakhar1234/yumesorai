@@ -7,6 +7,8 @@ import tempfile
 from flask import Blueprint, jsonify, request
 
 from services.code_runner import CobolRunner
+from services.transform_errors import RUNTIME_UNAVAILABLE
+from services.user_errors import user_error
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,8 @@ def cobol_run():
     work_dir = tempfile.mkdtemp(prefix="cobol_run_")
     try:
         build = _runner.build(cobol_source, work_dir)
+        if build.environment_missing:
+            return jsonify(RUNTIME_UNAVAILABLE), 503
         if not build.success:
             return jsonify({
                 "success": False,
@@ -56,8 +60,8 @@ def cobol_run():
         })
 
     except Exception as e:
-        logger.error("COBOL run error: %s", e, exc_info=True)
-        return jsonify({"error": f"COBOL execution failed: {str(e)}"}), 500
+        payload, status = user_error(e, "COBOL run")
+        return jsonify(payload), status
 
     finally:
         # Best-effort cleanup

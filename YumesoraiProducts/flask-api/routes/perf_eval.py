@@ -8,6 +8,8 @@ from flask import Blueprint, jsonify, request
 
 from config import Config
 from services.llm_provider import get_provider, get_model_from_request
+from services.transform_errors import answer_error
+from services.user_errors import user_error
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +89,7 @@ def perf_eval():
         f"=== {target_lang} Output ===\n```{target_lang.lower()}\n{modern_source}\n```"
     )
 
+    stop_reason = None
     try:
         provider = get_provider(Config, model_override=get_model_from_request())
 
@@ -100,6 +103,8 @@ def perf_eval():
             ) as stream:
                 for text in stream.text_stream:
                     collected.append(text)
+                get_final = getattr(stream, "get_final_message", None)
+                stop_reason = getattr(get_final(), "stop_reason", None) if get_final else None
             raw = "".join(collected).strip()
         else:
             result = provider.analyze(SYSTEM_PROMPT, user_prompt)
@@ -115,12 +120,15 @@ def perf_eval():
 
     except json.JSONDecodeError as e:
         logger.error(
-            "Perf eval JSON parse error: %s\nRaw: %s",
+            "Perf eval answer not usable (stop=%s): %s\nRaw: %s",
+            stop_reason,
             e,
             raw[:500] if "raw" in dir() else "N/A",
         )
-        return jsonify({"error": f"Failed to parse performance response as JSON: {str(e)}"}), 502
+        payload, status = answer_error(stop_reason, f"performance answer not valid JSON: {e}",
+                                       "Performance analysis")
+        return jsonify(payload), status
 
     except Exception as e:
-        logger.error("Perf eval error: %s", e, exc_info=True)
-        return jsonify({"error": f"Performance evaluation failed: {str(e)}"}), 500
+        payload, status = user_error(e, "Performance analysis")
+        return jsonify(payload), status

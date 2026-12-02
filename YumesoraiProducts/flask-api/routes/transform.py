@@ -15,6 +15,9 @@ from services.transform_cache import (
 )
 from services.cobol_source_kind import source_kind
 from services.github_files import _parse_github_url
+from services.output_safety import sanitize_generated_source
+from services.transform_errors import answer_error
+from services.user_errors import user_error
 from services.llm_provider import get_provider, get_model_from_request
 
 logger = logging.getLogger(__name__)
@@ -33,7 +36,9 @@ SYSTEM_PROMPT = (
     "3. Replace CALL statements with service method invocations.\n"
     "4. Use idiomatic patterns for the target language (e.g., Spring Boot for Java, "
     ".NET 8 for C#, FastAPI for Python).\n"
-    "5. Produce clean, production-ready code with proper error handling.\n\n"
+    "5. Produce clean, production-ready code with proper error handling.\n"
+    "6. Never put passwords, usernames, keys or tokens in code or configuration; "
+    "read them from environment variables (e.g. ${DB_USERNAME}, ${DB_PASSWORD}).\n\n"
     "Return ONLY a JSON object with exactly these keys:\n"
     "{\n"
     '  "modern_source": "The complete modernized source code as a single string",\n'
@@ -74,7 +79,10 @@ SPRING_BOOT_SYSTEM_PROMPT = (
     "4. Repositories extend JpaRepository<Entity, ID>. Use @Query for complex SQL.\n"
     "5. Entities use @Entity, @Table, @Id, @GeneratedValue, @Column.\n"
     "6. Use constructor injection (no @Autowired on fields).\n"
-    "7. Add a global @RestControllerAdvice exception handler.\n\n"
+    "7. Add a global @RestControllerAdvice exception handler.\n"
+    "8. Never put passwords, usernames, keys or tokens in application.properties or code; "
+    "read them from environment variables: spring.datasource.username=${DB_USERNAME}, "
+    "spring.datasource.password=${DB_PASSWORD}.\n\n"
     "## COBOL → Java Mapping\n"
     "- PIC 9 / PIC 9(n)       → int or long\n"
     "- PIC 9(n)V9(m) / COMP-3 → BigDecimal\n"
@@ -234,8 +242,11 @@ def transform():
         if cached:
             logger.info("Serving cached transform %s… for %s/%s %s lang=%s db=%s",
                         key[:12], owner, repo, file_path, target_lang, target_db)
+            # Results saved before the secrets rule are cleaned on the way out
+            safe_source, replaced = sanitize_generated_source(cached["modern_source"])
             return jsonify({
-                "modern_source": cached["modern_source"],
+                "modern_source": safe_source,
+                "secrets_replaced": replaced,
                 "file_tree": cached.get("file_tree", []),
                 "plan": cached.get("plan", {}),
                 "cobol_source": cached.get("cobol_source", program_content),
@@ -256,6 +267,7 @@ def transform():
     if repo_url:
         user_prompt = f"Repository: {repo_url}\n{user_prompt}"
 
+    stop_reason = None
     try:
         provider = get_provider(Config, model_override=model_override)
 
@@ -270,6 +282,8 @@ def transform():
             ) as stream:
                 for text in stream.text_stream:
                     collected.append(text)
+                get_final = getattr(stream, "get_final_message", None)
+                stop_reason = getattr(get_final(), "stop_reason", None) if get_final else None
             raw = "".join(collected).strip()
         else:
             # Fallback: use analyze and extract text
@@ -282,7 +296,8 @@ def transform():
 
         sections = json.loads(cleaned)
 
-        modern_source = sections.get("modern_source", "")
+        # Credentials the model wrote into configuration become environment placeholders
+        modern_source, replaced = sanitize_generated_source(sections.get("modern_source", ""))
         file_tree = sections.get("file_tree", [])
         plan = sections.get("plan", {})
 
@@ -310,15 +325,18 @@ def transform():
             "cobol_source": program_content,
             "cached": False,
             "generated_at": generated_at,
+            "secrets_replaced": replaced,
         })
 
     except json.JSONDecodeError as e:
-        logger.error("Transform JSON parse error: %s\nRaw: %s", e, raw[:500] if 'raw' in dir() else 'N/A')
-        return jsonify({"error": f"Failed to parse transform response as JSON: {str(e)}"}), 502
+        logger.error("Transform answer not usable (stop=%s): %s\nRaw: %s", stop_reason, e,
+                     raw[:500] if 'raw' in dir() else 'N/A')
+        payload, status = answer_error(stop_reason, f"transform answer not valid JSON: {e}", "Transform")
+        return jsonify(payload), status
 
     except Exception as e:
-        logger.error("Transform error: %s", e, exc_info=True)
-        return jsonify({"error": f"Transformation failed: {str(e)}"}), 500
+        payload, status = user_error(e, "Transform")
+        return jsonify(payload), status
 
 
 @transform_bp.route("/api/transform/save-code", methods=["POST"])

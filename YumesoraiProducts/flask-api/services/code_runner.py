@@ -21,6 +21,9 @@ class BuildResult:
     success: bool
     errors: str = ""
     output: str = ""
+    # True when the build tool itself is missing on this server (not a code error):
+    # asking the AI to "fix" the code cannot help.
+    environment_missing: bool = False
 
 
 @dataclass
@@ -58,7 +61,7 @@ class JavaRunner(CodeRunner):
 
     def build(self, source_code: str, work_dir: str) -> BuildResult:
         if not self._tool_available("javac"):
-            return BuildResult(False, errors="javac not found on PATH")
+            return BuildResult(False, errors="javac not found on PATH", environment_missing=True)
 
         match = re.search(r"public\s+class\s+(\w+)", source_code)
         if not match:
@@ -116,7 +119,7 @@ class PythonRunner(CodeRunner):
     def build(self, source_code: str, work_dir: str) -> BuildResult:
         python = "python3" if self._tool_available("python3") else "python"
         if not self._tool_available(python):
-            return BuildResult(False, errors="python3/python not found on PATH")
+            return BuildResult(False, errors="python3/python not found on PATH", environment_missing=True)
 
         src_path = os.path.join(work_dir, "program.py")
         with open(src_path, "w", encoding="utf-8") as f:
@@ -175,7 +178,7 @@ class CSharpRunner(CodeRunner):
 
     def build(self, source_code: str, work_dir: str) -> BuildResult:
         if not self._tool_available("dotnet"):
-            return BuildResult(False, errors="dotnet CLI not found on PATH")
+            return BuildResult(False, errors="dotnet CLI not found on PATH", environment_missing=True)
 
         with open(os.path.join(work_dir, "Program.cs"), "w", encoding="utf-8") as f:
             f.write(source_code)
@@ -236,7 +239,7 @@ class CobolRunner(CodeRunner):
 
     def build(self, source_code: str, work_dir: str) -> BuildResult:
         if not self._docker_available():
-            return BuildResult(False, errors="docker not found on PATH")
+            return BuildResult(False, errors="docker not found on PATH", environment_missing=True)
         if not self._image_exists():
             return BuildResult(
                 False,
@@ -244,6 +247,7 @@ class CobolRunner(CodeRunner):
                     f"Docker image '{self.IMAGE}' not found. "
                     "Run: docker build -f Dockerfile.gnucobol -t yumesorai-cobol ."
                 ),
+                environment_missing=True,
             )
 
         src_path = os.path.join(work_dir, "program.cob")
