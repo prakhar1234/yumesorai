@@ -1,27 +1,52 @@
-"""Server-side disk cache for generated transformation results."""
+"""Server-side disk cache for generated transformation results.
+
+Results are keyed on what was actually transformed: repository, full file path,
+the program's code, target language, target database and AI model. So:
+- a program that did not change is reused across commits (no AI call);
+- a program that changed always gets a new result;
+- same-named programs in different folders, different databases and
+  Testing-mode (cheaper model) results never share an entry;
+- no request value is used in a file name (the file name is a hash).
+"""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
+import tempfile
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "transform_cache")
 
-
-def _cache_path(owner: str, repo: str, branch: str, program_id: str, target_lang: str) -> str:
-    """Build the cache file path for a given owner/repo/branch/program_id/target_lang."""
-    safe_name = f"{owner}__{repo}__{branch}__{program_id}__{target_lang}.json"
-    return os.path.join(CACHE_DIR, safe_name)
+# Results saved before content keys: <owner>__<repo>__<branch>__<program>__<lang>.json
+_SAFE_PART = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def get_cached_transform(
-    owner: str, repo: str, branch: str, program_id: str, target_lang: str
-) -> dict | None:
-    """Read and return the cached transform JSON if it exists, else None."""
-    path = _cache_path(owner, repo, branch, program_id, target_lang)
+def _content_dir() -> str:
+    return os.path.join(CACHE_DIR, "by_content")
+
+
+def content_key(owner: str, repo: str, file_path: str, program_content: str,
+                target_lang: str, target_db: str, model_id: str) -> str:
+    """Stable key for one transformation input."""
+    payload = json.dumps({
+        "repo": f"{owner}/{repo}".lower(),
+        "path": file_path,
+        "code": hashlib.sha256(program_content.encode("utf-8")).hexdigest(),
+        "lang": target_lang,
+        "db": target_db,
+        "model": model_id,
+    }, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def get_cached_transform(key: str) -> dict | None:
+    """Return the cached result for a content key, or None."""
+    path = os.path.join(_content_dir(), f"{key}.json")
     if not os.path.isfile(path):
         return None
     try:
@@ -32,108 +57,54 @@ def get_cached_transform(
         return None
 
 
-def save_transform_cache(
-    owner: str,
-    repo: str,
-    branch: str,
-    program_id: str,
-    target_lang: str,
-    target_db: str,
-    commit_sha: str,
-    file_path: str,
-    cobol_source: str,
-    modern_source: str,
-    file_tree: list,
-    plan: dict,
-) -> None:
-    """Write the transform cache JSON file to disk."""
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    path = _cache_path(owner, repo, branch, program_id, target_lang)
-    data = {
-        "commit_sha": commit_sha,
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "target_lang": target_lang,
-        "target_db": target_db,
-        "file_path": file_path,
-        "cobol_source": cobol_source,
-        "modern_source": modern_source,
-        "file_tree": file_tree,
-        "plan": plan,
-    }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
-    logger.info(
-        "Saved transform cache for %s/%s@%s program=%s lang=%s",
-        owner, repo, branch, program_id, target_lang,
-    )
-
-
-def delete_cached_transform(
-    owner: str, repo: str, branch: str, program_id: str, target_lang: str
-) -> bool:
-    """Delete the cached transform file for a given program+lang. Returns True if deleted."""
-    path = _cache_path(owner, repo, branch, program_id, target_lang)
-    if os.path.isfile(path):
-        try:
-            os.remove(path)
-            logger.info(
-                "Deleted transform cache for %s/%s@%s program=%s lang=%s",
-                owner, repo, branch, program_id, target_lang,
-            )
-            return True
-        except OSError as e:
-            logger.warning("Failed to delete transform cache file %s: %s", path, e)
-            return False
-    return False
-
-
-def check_transform_freshness(
-    owner: str, repo: str, branch: str, program_id: str, target_lang: str
-) -> dict:
-    """Check if a cached transform is stale vs GitHub's latest commit.
-
-    Returns a dict with freshness info and timestamps.
-    """
-    from services.github_files import get_latest_commit_info
-
-    result = {
-        "has_cached_transform": False,
-        "is_fresh": False,
-        "cached_commit_sha": "",
-        "cached_generated_at": "",
-        "latest_commit_sha": "",
-        "latest_commit_date": "",
-        "latest_commit_message": "",
-        "updates_available": False,
-    }
-
-    # Check if we have a cached transform
-    cached = get_cached_transform(owner, repo, branch, program_id, target_lang)
-    if not cached:
-        return result
-
-    result["has_cached_transform"] = True
-    result["cached_commit_sha"] = cached.get("commit_sha", "")
-    result["cached_generated_at"] = cached.get("generated_at", "")
-
-    # Fetch latest commit info from GitHub
+def save_transform_cache(key: str, record: dict) -> dict:
+    """Write a result under its content key (atomically). Returns the stored record."""
+    os.makedirs(_content_dir(), exist_ok=True)
+    data = dict(record)
+    data.setdefault("generated_at", datetime.now(timezone.utc).isoformat())
+    fd, tmp = tempfile.mkstemp(dir=_content_dir(), suffix=".tmp")
     try:
-        latest = get_latest_commit_info(owner, repo, branch)
-    except Exception as e:
-        logger.warning(
-            "Could not check freshness for %s/%s@%s: %s",
-            owner, repo, branch, e,
-        )
-        # Can't verify -- assume stale to be safe
-        result["updates_available"] = True
-        return result
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, os.path.join(_content_dir(), f"{key}.json"))
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    logger.info("Saved transform cache %s… for %s (%s/%s)", key[:12],
+                data.get("file_path"), data.get("target_lang"), data.get("target_db"))
+    return data
 
-    result["latest_commit_sha"] = latest["sha"]
-    result["latest_commit_date"] = latest["date"]
-    result["latest_commit_message"] = latest["message"]
 
-    is_fresh = latest["sha"] == result["cached_commit_sha"]
-    result["is_fresh"] = is_fresh
-    result["updates_available"] = not is_fresh
+def find_legacy_transform(owner: str, repo: str, branch: str, program_id: str,
+                          target_lang: str, target_db: str, program_content: str) -> dict | None:
+    """A result saved before content keys, if it was made from exactly this code.
 
-    return result
+    Only used for the default (production) model: older entries did not record
+    the model. Any branch is accepted because the code must match exactly (some
+    entries were saved under a different branch name than the code came from).
+    Unsafe names are never turned into file paths.
+    """
+    parts = (owner, repo, program_id, target_lang)
+    if not all(p and _SAFE_PART.match(p) and p not in (".", "..") for p in parts):
+        return None
+    if not os.path.isdir(CACHE_DIR):
+        return None
+    prefix, suffix = f"{owner}__{repo}__", f"__{program_id}__{target_lang}.json"
+    names = sorted(n for n in os.listdir(CACHE_DIR) if n.startswith(prefix) and n.endswith(suffix))
+    # The requested branch first, then any other branch
+    names.sort(key=lambda n: n != f"{prefix}{branch}{suffix}")
+    for name in names:
+        try:
+            with open(os.path.join(CACHE_DIR, name), "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            continue
+        if (data.get("cobol_source") or "").strip() != program_content.strip():
+            continue
+        if (data.get("target_db") or "postgresql") != target_db:
+            continue
+        return data
+    return None

@@ -242,50 +242,22 @@ function highlightCobolLine(line: string): JSX.Element {
   return <span style={{ color: '#9fb0c6' }}>{line}</span>;
 }
 
-/* ---------- Transform cache (localStorage) ---------- */
+/* ---------- Old browser cache clean-up ---------- */
 
-interface CachedTransformOutput {
-  commitSha: string;
-  cobolSource: string;
-  modernSource: string;
-  fileTree: string[];
-  timestamp: number; // epoch ms when cached
-}
+/**
+ * Results are cached on the server (keyed on the code, database and model).
+ * Earlier versions also kept a copy of every result in localStorage; remove
+ * those copies so they can't be served stale or fill the browser's storage.
+ */
+const OLD_CACHE_PREFIX = 'xform_cache:';
 
-const CACHE_PREFIX = 'xform_cache:';
-
-function buildCacheKey(repoUrl: string, branch: string, filePath: string, targetLang: string, targetDb: string): string {
-  return `${CACHE_PREFIX}${repoUrl}::${branch}::${filePath}::${targetLang}::${targetDb}`;
-}
-
-function getCachedTransform(
-  repoUrl: string, branch: string, filePath: string, targetLang: string, targetDb: string, currentCommitSha: string,
-): CachedTransformOutput | null {
+function clearOldBrowserCache(): void {
   try {
-    const key = buildCacheKey(repoUrl, branch, filePath, targetLang, targetDb);
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const entry: CachedTransformOutput = JSON.parse(raw);
-    // Only return if the git commit SHA matches — stale cache is skipped
-    if (entry.commitSha === currentCommitSha) return entry;
-    // Commit changed — remove stale entry
-    localStorage.removeItem(key);
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(OLD_CACHE_PREFIX)) localStorage.removeItem(key);
+    }
   } catch {
-    // Corrupted entry
-  }
-  return null;
-}
-
-function setCachedTransform(
-  repoUrl: string, branch: string, filePath: string, targetLang: string, targetDb: string,
-  commitSha: string, cobolSource: string, modernSource: string, fileTree: string[],
-): void {
-  try {
-    const key = buildCacheKey(repoUrl, branch, filePath, targetLang, targetDb);
-    const entry: CachedTransformOutput = { commitSha, cobolSource, modernSource, fileTree, timestamp: Date.now() };
-    localStorage.setItem(key, JSON.stringify(entry));
-  } catch {
-    // Storage full or unavailable — non-fatal
+    // Storage unavailable — nothing to clear
   }
 }
 
@@ -341,7 +313,6 @@ export function XformWorkspace({
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; current: string }>({ done: 0, total: 0, current: '' });
 
   // Refs
-  const editTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loopAbortRef = useRef<AbortController | null>(null);
 
   // Parity stage state
@@ -379,39 +350,16 @@ export function XformWorkspace({
 
   const langLabel = targetLang === 'java' ? 'Java' : targetLang === 'csharp' ? 'C#' : targetLang === 'python' ? 'Python' : 'Microservices';
 
-  /* ---------- Transform: fetch saved edits ---------- */
+  // Remove copies of results that earlier versions kept in this browser
+  useEffect(() => {
+    clearOldBrowserCache();
+  }, []);
 
-  const fetchSavedEdits = useCallback(async (program: ProgramEntry) => {
-    try {
-      const resp = await fetch('/api/demystifier/transform/get-edits', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          repo_url: repoUrl,
-          branch,
-          file_path: program.path,
-          target_lang: targetLang,
-        }),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.edits && data.edits.content) {
-          return data.edits.content as string;
-        }
-      }
-    } catch {
-      // Non-fatal
-    }
-    return null;
-  }, [repoUrl, branch, targetLang]);
-
-  /* ---------- Batch Transform: call LLM API for all programs sequentially ---------- */
+  /* ---------- Batch Transform: call the transform API for all programs sequentially ---------- */
   /*
-   * Caching rule: before hitting the transform API, check localStorage for a
-   * cached output whose commitSha matches the current branch head.  If the SHA
-   * matches the cached entry is reused (the branch hasn't moved).  If the SHA
-   * differs (new commits on the branch) the stale entry is discarded and we
-   * re-transform via the API, then cache the fresh result.
+   * Results are cached on the server, keyed on the program's code, the target
+   * database and the AI model: an unchanged program is served from the cache
+   * (no AI call) and a changed one is regenerated.
    */
 
   const handleStartBatchTransform = useCallback(async () => {
@@ -425,46 +373,6 @@ export function XformWorkspace({
       const program = programs[i];
       setBatchProgress({ done: i, total: programs.length, current: program.name });
 
-      const savedEdits = await fetchSavedEdits(program);
-
-      // --- Check frontend cache (commitSha match = branch unchanged) ---
-      const cached = getCachedTransform(repoUrl, branch, program.path, targetLang, targetDb, commitSha);
-
-      if (cached) {
-        // Cache hit — reuse without calling the API
-        const cobolSrc = cached.cobolSource;
-        const modernSrc = cached.modernSource;
-
-        let editedSrc: string;
-        let indicator: 'Original' | 'Cached' | 'Edited';
-        if (savedEdits) {
-          editedSrc = savedEdits;
-          indicator = 'Edited';
-        } else {
-          editedSrc = modernSrc;
-          indicator = 'Cached';
-        }
-
-        setResults(prev => ({
-          ...prev,
-          [program.path]: {
-            cobolSource: cobolSrc,
-            modernSource: modernSrc,
-            editedModernSource: editedSrc,
-            fileTree: cached.fileTree,
-            cached: true,
-            editIndicator: indicator,
-            testInput: '',
-            expectedOutput: '',
-            loopRunning: false,
-            loopEvents: [],
-            loopResult: null,
-          },
-        }));
-        continue; // next program — no API call needed
-      }
-
-      // --- Cache miss or stale — call the transform API ---
       try {
         const resp = await fetch('/api/demystifier/transform', {
           method: 'POST',
@@ -491,28 +399,15 @@ export function XformWorkspace({
         const modernSrc = data.modern_source || '';
         const apiCached = data.cached ?? false;
 
-        // Persist to localStorage for future runs at the same commit
-        setCachedTransform(repoUrl, branch, program.path, targetLang, targetDb, commitSha, cobolSrc, modernSrc, data.file_tree || []);
-
-        let editedSrc: string;
-        let indicator: 'Original' | 'Cached' | 'Edited';
-        if (savedEdits) {
-          editedSrc = savedEdits;
-          indicator = 'Edited';
-        } else {
-          editedSrc = modernSrc;
-          indicator = apiCached ? 'Cached' : 'Original';
-        }
-
         setResults(prev => ({
           ...prev,
           [program.path]: {
             cobolSource: cobolSrc,
             modernSource: modernSrc,
-            editedModernSource: editedSrc,
+            editedModernSource: modernSrc,
             fileTree: data.file_tree || [],
             cached: apiCached,
-            editIndicator: indicator,
+            editIndicator: apiCached ? 'Cached' : 'Original',
             testInput: '',
             expectedOutput: '',
             loopRunning: false,
@@ -546,10 +441,12 @@ export function XformWorkspace({
     setBatchTransforming(false);
     setBatchDone(true);
     setActiveTab(programs[0]?.path || '');
-  }, [programs, repoUrl, commitSha, branch, targetLang, targetDb, fetchSavedEdits]);
+  }, [programs, repoUrl, commitSha, branch, targetLang, targetDb]);
 
-  /* ---------- Transform: save edits on change (debounced 2s) ---------- */
+  /* ---------- Transform: edits stay in this browser session ---------- */
 
+  // Nothing is sent to the server: the edits are this user's own and never
+  // change the shared cached result that other users are served.
   const handleModernCodeEdit = useCallback((newCode: string) => {
     setResults(prev => {
       const current = prev[activeTab];
@@ -559,34 +456,22 @@ export function XformWorkspace({
         [activeTab]: { ...current, editedModernSource: newCode, editIndicator: 'Edited' },
       };
     });
+  }, [activeTab]);
 
-    if (editTimerRef.current) clearTimeout(editTimerRef.current);
-    editTimerRef.current = setTimeout(async () => {
-      try {
-        await fetch('/api/demystifier/transform/save-code', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            repo_url: repoUrl,
-            branch,
-            file_path: activeTab,
-            content: newCode,
-            target_lang: targetLang,
-            commit_sha: commitSha,
-          }),
-        });
-      } catch {
-        // Non-fatal save failure
-      }
-    }, 2000);
-  }, [activeTab, repoUrl, branch, targetLang, commitSha]);
-
-  // Cleanup edit timer on unmount
-  useEffect(() => {
-    return () => {
-      if (editTimerRef.current) clearTimeout(editTimerRef.current);
-    };
-  }, []);
+  const handleRevertEdits = useCallback(() => {
+    setResults(prev => {
+      const current = prev[activeTab];
+      if (!current) return prev;
+      return {
+        ...prev,
+        [activeTab]: {
+          ...current,
+          editedModernSource: current.modernSource,
+          editIndicator: current.cached ? 'Cached' : 'Original',
+        },
+      };
+    });
+  }, [activeTab]);
 
   /* ---------- Per-tab test input / expected output handlers ---------- */
 
@@ -918,6 +803,7 @@ export function XformWorkspace({
             batchDone={batchDone}
             langLabel={langLabel}
             onModernCodeEdit={handleModernCodeEdit}
+            onRevertEdits={handleRevertEdits}
             onProceedToParity={() => setStage('parity')}
             onTestInputChange={handleTestInputChange}
             onExpectedOutputChange={handleExpectedOutputChange}
@@ -1077,6 +963,7 @@ function TransformStage({
   batchDone,
   langLabel,
   onModernCodeEdit,
+  onRevertEdits,
   onProceedToParity,
   onTestInputChange,
   onExpectedOutputChange,
@@ -1091,6 +978,7 @@ function TransformStage({
   batchDone: boolean;
   langLabel: string;
   onModernCodeEdit: (code: string) => void;
+  onRevertEdits: () => void;
   onProceedToParity: () => void;
   onTestInputChange: (v: string) => void;
   onExpectedOutputChange: (v: string) => void;
@@ -1226,9 +1114,23 @@ function TransformStage({
           })}
         </div>
         <div className="flex items-center gap-3">
-          <span className={`text-[9px] font-semibold px-2 py-0.5 rounded-full border ${ic.bg} ${ic.border} ${ic.text}`} style={mono}>
+          <span
+            className={`text-[9px] font-semibold px-2 py-0.5 rounded-full border ${ic.bg} ${ic.border} ${ic.text}`}
+            style={mono}
+            title={activeResult.editIndicator === 'Edited' ? 'Your edits stay in this browser tab only; they are not saved or shared' : undefined}
+          >
             {activeResult.editIndicator}{activeResult.cached && activeResult.editIndicator === 'Cached' ? ' (from cache)' : ''}
           </span>
+          {activeResult.editIndicator === 'Edited' && (
+            <button
+              onClick={onRevertEdits}
+              className="px-2.5 py-1 text-[10px] font-semibold rounded-md border border-[#2a3140] text-[#9fb0c6] hover:text-[#e6edf7] hover:border-[#45c4b0] transition-colors"
+              style={mono}
+              title="Discard your edits to this program and show the generated code again"
+            >
+              Revert
+            </button>
+          )}
           <button
             onClick={onProceedToParity}
             className="px-4 py-1.5 text-[11px] font-semibold rounded-md bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3db3a0] transition-colors"

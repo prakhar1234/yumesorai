@@ -8,14 +8,10 @@ from flask import Blueprint, jsonify, request
 
 from config import Config
 from services.transform_cache import (
+    content_key,
+    find_legacy_transform,
     get_cached_transform,
     save_transform_cache,
-    check_transform_freshness,
-    delete_cached_transform,
-)
-from services.transform_edits_cache import (
-    get_saved_transform_edits,
-    save_transform_edits,
 )
 from services.github_files import _parse_github_url
 from services.llm_provider import get_provider, get_model_from_request
@@ -157,6 +153,14 @@ def _lang_label(target_lang: str) -> str:
     return labels.get(target_lang, target_lang)
 
 
+def _model_id(model_override: str | None) -> str:
+    """The provider and model a request will use (part of the cache key)."""
+    provider = getattr(Config, "LLM_PROVIDER", "anthropic").lower()
+    default = (getattr(Config, "OPENAI_MODEL", "") if provider == "openai"
+               else getattr(Config, "ANTHROPIC_MODEL", ""))
+    return f"{provider}:{model_override or default}"
+
+
 def _db_label(target_db: str) -> str:
     """Convert a target_db id to a human-readable label."""
     labels = {
@@ -176,8 +180,8 @@ def transform():
         program_content (str): The full COBOL source code.
         file_path (str, optional): The source file name for context.
         repo_url (str, optional): The repository URL for context.
-        commit_sha (str, optional): Current commit SHA for cache freshness.
-        branch (str, optional): Branch name for cache key.
+        commit_sha (str, optional): Commit SHA, recorded with the result.
+        branch (str, optional): Branch name, recorded with the result.
         target_lang (str): Target language id (java, csharp, python, microservices).
         target_db (str): Target database id (postgresql, oracle, mssql, dynamodb).
 
@@ -200,22 +204,30 @@ def transform():
     branch = data.get("branch", "")
 
     program_name, program_id = _extract_program_id(file_path)
+    model_override = get_model_from_request()
 
-    # --- Cache lookup ---
-    owner, repo = None, None
-    if repo_url and commit_sha and branch:
+    # --- Cache lookup: keyed on the code itself, so unchanged programs are
+    # reused across commits and changed ones are always regenerated ---
+    owner, repo, key = None, None, None
+    if repo_url:
         try:
             owner, repo, _ = _parse_github_url(repo_url)
         except ValueError:
             logger.warning("Could not parse repo_url for cache: %s", repo_url)
 
-    if owner and repo and commit_sha and branch:
-        cached = get_cached_transform(owner, repo, branch, program_id, target_lang)
-        if cached and cached.get("commit_sha") == commit_sha:
-            logger.info(
-                "Serving cached transform for %s/%s@%s program=%s lang=%s (sha=%s)",
-                owner, repo, branch, program_id, target_lang, commit_sha[:8],
-            )
+    if owner and repo:
+        key = content_key(owner, repo, file_path, program_content, target_lang,
+                          target_db, _model_id(model_override))
+        cached = get_cached_transform(key)
+        if cached is None and model_override is None:
+            legacy = find_legacy_transform(owner, repo, branch, program_id, target_lang,
+                                           target_db, program_content)
+            if legacy:
+                cached = save_transform_cache(key, {**legacy, "file_path": file_path,
+                                                    "model": _model_id(None)})
+        if cached:
+            logger.info("Serving cached transform %s… for %s/%s %s lang=%s db=%s",
+                        key[:12], owner, repo, file_path, target_lang, target_db)
             return jsonify({
                 "modern_source": cached["modern_source"],
                 "file_tree": cached.get("file_tree", []),
@@ -239,7 +251,7 @@ def transform():
         user_prompt = f"Repository: {repo_url}\n{user_prompt}"
 
     try:
-        provider = get_provider(Config, model_override=get_model_from_request())
+        provider = get_provider(Config, model_override=model_override)
 
         if hasattr(provider, "client") and hasattr(provider, "model"):
             # Anthropic provider
@@ -270,16 +282,20 @@ def transform():
 
         # --- Save to cache ---
         generated_at = ""
-        if owner and repo and commit_sha and branch:
-            save_transform_cache(
-                owner, repo, branch, program_id, target_lang, target_db,
-                commit_sha, file_path, program_content, modern_source,
-                file_tree, plan,
-            )
-            # Read back the generated_at from what we just saved
-            fresh = get_cached_transform(owner, repo, branch, program_id, target_lang)
-            if fresh:
-                generated_at = fresh.get("generated_at", "")
+        if key:
+            saved = save_transform_cache(key, {
+                "commit_sha": commit_sha,
+                "branch": branch,
+                "target_lang": target_lang,
+                "target_db": target_db,
+                "model": _model_id(model_override),
+                "file_path": file_path,
+                "cobol_source": program_content,
+                "modern_source": modern_source,
+                "file_tree": file_tree,
+                "plan": plan,
+            })
+            generated_at = saved.get("generated_at", "")
 
         return jsonify({
             "modern_source": modern_source,
@@ -299,127 +315,17 @@ def transform():
         return jsonify({"error": f"Transformation failed: {str(e)}"}), 500
 
 
-@transform_bp.route("/api/transform/check-freshness", methods=["POST"])
-def transform_check_freshness():
-    """Check if a cached transform is stale compared to GitHub's latest commit.
-
-    Expects JSON body:
-        repo_url (str): The repository URL.
-        branch (str): Branch name.
-        file_path (str): The source file path.
-        target_lang (str): Target language id.
-
-    Returns:
-        JSON with freshness info including timestamps.
-    """
-    data = request.get_json(silent=True)
-    if data is None:
-        return jsonify({"error": "Request body must be valid JSON"}), 400
-
-    repo_url = data.get("repo_url", "")
-    branch = data.get("branch", "")
-    file_path = data.get("file_path", "")
-    target_lang = data.get("target_lang", "java")
-
-    if not repo_url or not branch or not file_path:
-        return jsonify({"error": "repo_url, branch, and file_path are required"}), 400
-
-    try:
-        owner, repo, _ = _parse_github_url(repo_url)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    _, program_id = _extract_program_id(file_path)
-
-    try:
-        result = check_transform_freshness(owner, repo, branch, program_id, target_lang)
-        return jsonify(result)
-    except Exception as e:
-        logger.error("Transform freshness check error: %s", e, exc_info=True)
-        return jsonify({"error": f"Freshness check failed: {str(e)}"}), 500
-
-
 @transform_bp.route("/api/transform/save-code", methods=["POST"])
 def transform_save_code():
-    """Save user-edited modern code and invalidate the transform cache.
+    """Kept for older web pages: edits now stay in the user's browser session.
 
-    Expects JSON body:
-        repo_url (str): The repository URL.
-        branch (str): Branch name.
-        file_path (str): The source file path.
-        content (str): The edited modern code content.
-        target_lang (str): Target language id.
-        commit_sha (str, optional): The commit SHA.
-
-    Returns:
-        JSON with { saved: true, saved_at: ISO timestamp }.
+    Nothing is stored and the shared transform cache is never deleted, so one
+    user's edits can neither reach other users nor force a paid regeneration.
     """
-    data = request.get_json(silent=True)
-    if data is None:
-        return jsonify({"error": "Request body must be valid JSON"}), 400
-
-    repo_url = data.get("repo_url", "")
-    branch = data.get("branch", "")
-    file_path = data.get("file_path", "")
-    content = data.get("content")
-    target_lang = data.get("target_lang", "java")
-
-    if not repo_url or not branch or not file_path or content is None:
-        return jsonify({"error": "repo_url, branch, file_path, and content are required"}), 400
-
-    try:
-        owner, repo, _ = _parse_github_url(repo_url)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    _, program_id = _extract_program_id(file_path)
-    commit_sha = data.get("commit_sha", "")
-
-    try:
-        saved_at = save_transform_edits(
-            owner, repo, branch, program_id, target_lang,
-            file_path, content, commit_sha,
-        )
-        # Invalidate the transform cache so next transform request regenerates
-        delete_cached_transform(owner, repo, branch, program_id, target_lang)
-
-        return jsonify({"saved": True, "saved_at": saved_at})
-    except Exception as e:
-        logger.error("Save transform code error: %s", e, exc_info=True)
-        return jsonify({"error": f"Failed to save code: {str(e)}"}), 500
+    return jsonify({"saved": False, "session_only": True})
 
 
 @transform_bp.route("/api/transform/get-edits", methods=["POST"])
 def transform_get_edits():
-    """Retrieve previously saved user edits to modern code.
-
-    Expects JSON body:
-        repo_url (str): The repository URL.
-        branch (str): Branch name.
-        file_path (str): The source file path.
-        target_lang (str): Target language id.
-
-    Returns:
-        JSON with the saved edits or { edits: null } if none exist.
-    """
-    data = request.get_json(silent=True)
-    if data is None:
-        return jsonify({"error": "Request body must be valid JSON"}), 400
-
-    repo_url = data.get("repo_url", "")
-    branch = data.get("branch", "")
-    file_path = data.get("file_path", "")
-    target_lang = data.get("target_lang", "java")
-
-    if not repo_url or not branch or not file_path:
-        return jsonify({"error": "repo_url, branch, and file_path are required"}), 400
-
-    try:
-        owner, repo, _ = _parse_github_url(repo_url)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
-
-    _, program_id = _extract_program_id(file_path)
-
-    edits = get_saved_transform_edits(owner, repo, branch, program_id, target_lang)
-    return jsonify({"edits": edits})
+    """Kept for older web pages: edits are no longer stored on the server."""
+    return jsonify({"edits": None})
