@@ -223,6 +223,7 @@ def run_transform_loop(
     expected_output: str,
     file_path: str = "unknown",
     max_iterations: int = 5,
+    model_override: str | None = None,
 ) -> Generator[dict, None, None]:
     """Run the transform-build-test-fix agent loop.
 
@@ -245,9 +246,8 @@ def run_transform_loop(
         return
 
     client = anthropic.Anthropic(api_key=api_key)
-    # Respect testing_mode from the request if present
-    from services.llm_provider import get_model_from_request
-    model_override = get_model_from_request()
+    # Testing mode is resolved by the route while the request is still active:
+    # this generator keeps running after the request context has closed.
     model = model_override or getattr(Config, "ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
     # Resolve runner
@@ -305,7 +305,22 @@ def run_transform_loop(
     keeper = _CacheKeeper(client, model, system_blocks)
     keeper.set_messages(messages)
     keeper.start()
+    work_dirs: list[str] = []
+    try:
+        yield from _iterate(client, model, system_blocks, messages, keeper, runner,
+                            lang_label, test_input, expected_output, max_iterations,
+                            work_dirs)
+    finally:
+        # Runs on every exit: normal end, an error, or the client disconnecting
+        # (the generator is closed), so the keep-alive never outlives the run.
+        keeper.stop()
+        for work_dir in work_dirs:
+            _cleanup(work_dir)
 
+
+def _iterate(client, model, system_blocks, messages, keeper, runner, lang_label,
+             test_input, expected_output, max_iterations, work_dirs):
+    """The transform → build → run → compare iterations of run_transform_loop."""
     # ------------------------------------------------------------------
     # Iteration loop
     # ------------------------------------------------------------------
@@ -362,6 +377,7 @@ def run_transform_loop(
                "message": f"Building {lang_label} code..."}
 
         work_dir = tempfile.mkdtemp(prefix=f"xform_loop_{iteration}_")
+        work_dirs.append(work_dir)
         try:
             build = runner.build(modern_source, work_dir)
         except Exception as exc:
