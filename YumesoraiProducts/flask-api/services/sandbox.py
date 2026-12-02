@@ -289,10 +289,14 @@ def build_report(exit_code: int, log: str, outputs: dict[str, bytes], sbom_error
     compile_log = sections.get("compiler:compile", "") + sections.get("compiler:testCompile", "")
     if stop == "compile":
         compile_log = log
-    errors = [_finding(m.group(2), m.group(3), "compile", m.group(4))
-              for m in _COMPILER_LINE.finditer(compile_log) if m.group(1) == "ERROR"]
-    warnings = [_finding(m.group(2), m.group(3), (re.match(r"\[(\w+)\]", m.group(4)) or [None, "javac"])[1],
-                         m.group(4)) for m in _COMPILER_LINE.finditer(compile_log) if m.group(1) == "WARNING"]
+    def compiler_finding(m, default_rule):
+        # Error Prone and javac lint messages start with their check name: "[SelfAssignment] …"
+        tagged = re.match(r"\[(\w+)\]\s*(.*)", m.group(4))
+        rule, message = (tagged.group(1), tagged.group(2)) if tagged else (default_rule, m.group(4))
+        return _finding(m.group(2), m.group(3), rule, message)
+
+    errors = [compiler_finding(m, "compile") for m in _COMPILER_LINE.finditer(compile_log) if m.group(1) == "ERROR"]
+    warnings = [compiler_finding(m, "javac") for m in _COMPILER_LINE.finditer(compile_log) if m.group(1) == "WARNING"]
     errors, warnings = _unique(errors), _unique(warnings)
     if stop == "compile" and not errors:
         errors = [_finding("", None, "compile", line.removeprefix("[ERROR] "))
