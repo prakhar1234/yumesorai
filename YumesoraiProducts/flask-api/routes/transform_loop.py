@@ -6,6 +6,7 @@ import logging
 from flask import Blueprint, Response, jsonify, request
 
 from services.agent_loop import run_transform_loop
+from services.llm_provider import get_model_from_request
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +50,8 @@ def loop():
     target_db = data.get("target_db", "postgresql")
     file_path = data.get("file_path", "unknown")
     max_iterations = min(int(data.get("max_iterations", 5)), 10)
+    # Read testing mode now: the stream below runs after the request context closes.
+    model_override = get_model_from_request()
 
     def generate():
         for event in run_transform_loop(
@@ -59,6 +62,7 @@ def loop():
             expected_output=expected_output,
             file_path=file_path,
             max_iterations=max_iterations,
+            model_override=model_override,
         ):
             yield json.dumps(event, default=str) + "\n"
 
