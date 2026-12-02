@@ -13,6 +13,7 @@ from services.transform_cache import (
     get_cached_transform,
     save_transform_cache,
 )
+from services.cobol_source_kind import source_kind
 from services.github_files import _parse_github_url
 from services.llm_provider import get_provider, get_model_from_request
 
@@ -195,6 +196,11 @@ def transform():
     program_content = data.get("program_content", "").strip()
     if not program_content:
         return jsonify({"error": "program_content is required"}), 400
+
+    # Never spend an AI call on a file that is not a COBOL program
+    kind, reason = source_kind(program_content)
+    if kind != "program":
+        return jsonify({"error": reason, "code": "not_a_program", "kind": kind}), 422
 
     target_lang = data.get("target_lang", "java")
     target_db = data.get("target_db", "postgresql")

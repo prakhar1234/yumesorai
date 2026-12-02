@@ -154,6 +154,10 @@ interface ProgramTransformResult {
   loopRunning: boolean;
   loopEvents: LoopEvent[];
   loopResult: LoopEvent | null;
+  /** Outcome of the transform request for this program */
+  status: 'done' | 'cached' | 'failed' | 'cancelled';
+  /** Short, safe message when the status is failed or cancelled */
+  error?: string;
 }
 
 const mono = { fontFamily: "'IBM Plex Mono', monospace" };
@@ -263,9 +267,43 @@ function clearOldBrowserCache(): void {
 
 /* ---------- Helper: derive programs from sources ---------- */
 
-function deriveProgramList(sources: SourceFile[]): ProgramEntry[] {
-  return sources
-    .filter(s => s.type === 'program')
+/**
+ * Files are labelled "program" from their name or folder, so screen maps, data
+ * files and empty files can carry the label. Only real COBOL programs are
+ * transformed; the rest are listed with a reason and never sent to the AI.
+ * Same rules as flask-api/services/cobol_source_kind.py (which also refuses them).
+ */
+const SKIP_REASONS = {
+  empty: 'Empty file',
+  screen_map: 'Screen map (BMS), not a program',
+  not_cobol: 'Not a COBOL program (no IDENTIFICATION and PROCEDURE DIVISION)',
+} as const;
+
+function sourceKind(content: string): keyof typeof SKIP_REASONS | 'program' {
+  if (!content.trim()) return 'empty';
+  // Fixed-format COBOL comments: '*' or '/' in column 7
+  const code = content.split(/\r?\n/).filter(l => !(l.length > 6 && (l[6] === '*' || l[6] === '/'))).join('\n');
+  if (/\b(?:DFHMSD|DFHMDI|DFHMDF)\b/i.test(code)) return 'screen_map';
+  if (/\b(?:IDENTIFICATION|ID)\s+DIVISION\b/i.test(code) && /\bPROCEDURE\s+DIVISION\b/i.test(code)) return 'program';
+  return 'not_cobol';
+}
+
+interface SkippedFile {
+  name: string;
+  path: string;
+  reason: string;
+}
+
+function deriveProgramList(sources: SourceFile[]): { programs: ProgramEntry[]; skipped: SkippedFile[] } {
+  const candidates = sources.filter(s => s.type === 'program');
+  const skipped: SkippedFile[] = [];
+  const programs = candidates
+    .filter(s => {
+      const kind = sourceKind(s.content);
+      if (kind === 'program') return true;
+      skipped.push({ name: s.name, path: s.path, reason: SKIP_REASONS[kind] });
+      return false;
+    })
     .map(s => {
       const lines = s.content.split('\n');
       const loc = lines.length;
@@ -288,6 +326,33 @@ function deriveProgramList(sources: SourceFile[]): ProgramEntry[] {
       };
     })
     .sort((a, b) => b.loc - a.loc);
+  return { programs, skipped };
+}
+
+/** An empty result for a program that has no output (failed or cancelled). */
+function emptyResult(program: ProgramEntry, status: 'failed' | 'cancelled', error: string): ProgramTransformResult {
+  return {
+    cobolSource: program.content,
+    modernSource: '',
+    editedModernSource: '',
+    fileTree: [],
+    cached: false,
+    editIndicator: 'Original',
+    testInput: '',
+    expectedOutput: '',
+    loopRunning: false,
+    loopEvents: [],
+    loopResult: null,
+    status,
+    error,
+  };
+}
+
+/** Short, safe text for a failed transform request (no raw server details). */
+function transformFailureMessage(httpStatus: number): string {
+  if (httpStatus === 422) return 'Not transformed: this file is not a COBOL program.';
+  if (httpStatus === 504) return 'Transform failed: it took too long and was stopped.';
+  return `Transform failed (server error ${httpStatus}).`;
 }
 
 export function XformWorkspace({
@@ -300,7 +365,7 @@ export function XformWorkspace({
   onBack,
 }: XformWorkspaceProps) {
   const { testingMode } = useTestingMode();
-  const programs = deriveProgramList(sources);
+  const { programs, skipped } = useMemo(() => deriveProgramList(sources), [sources]);
 
   const [stage, setStage] = useState<Stage>('plan');
 
@@ -311,9 +376,15 @@ export function XformWorkspace({
   const [batchDone, setBatchDone] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; current: string }>({ done: 0, total: 0, current: '' });
+  // Programs chosen on the Plan page (all real programs by default) and the ones in the last run
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set(programs.map(p => p.path)));
+  const [batchPaths, setBatchPaths] = useState<string[]>([]);
+  const [retryingPath, setRetryingPath] = useState<string | null>(null);
 
   // Refs
   const loopAbortRef = useRef<AbortController | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const retryAbortRef = useRef<AbortController | null>(null);
 
   // Parity stage state
   const [parityInputData, setParityInputData] = useState('');
@@ -362,86 +433,139 @@ export function XformWorkspace({
    * (no AI call) and a changed one is regenerated.
    */
 
+  /** Transform one program; never throws (failures and cancellation become a status). */
+  const transformProgram = useCallback(async (program: ProgramEntry, signal: AbortSignal): Promise<ProgramTransformResult> => {
+    try {
+      const resp = await fetch('/api/demystifier/transform', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          program_content: program.content,
+          file_path: program.path,
+          repo_url: repoUrl,
+          commit_sha: commitSha,
+          branch,
+          target_lang: targetLang,
+          target_db: targetDb,
+          ...(testingMode && { testing_mode: true }),
+        }),
+        signal,
+      });
+      if (!resp.ok) return emptyResult(program, 'failed', transformFailureMessage(resp.status));
+
+      const data = await resp.json();
+      const modernSrc = data.modern_source || '';
+      const apiCached = data.cached ?? false;
+      return {
+        cobolSource: data.cobol_source || program.content,
+        modernSource: modernSrc,
+        editedModernSource: modernSrc,
+        fileTree: data.file_tree || [],
+        cached: apiCached,
+        editIndicator: apiCached ? 'Cached' : 'Original',
+        testInput: '',
+        expectedOutput: '',
+        loopRunning: false,
+        loopEvents: [],
+        loopResult: null,
+        status: apiCached ? 'cached' : 'done',
+      };
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') {
+        return emptyResult(program, 'cancelled', 'Cancelled before it finished.');
+      }
+      return emptyResult(program, 'failed', "Transform failed: couldn't reach the server.");
+    }
+  }, [repoUrl, commitSha, branch, targetLang, targetDb, testingMode]);
+
+  /* ---------- Batch Transform: the selected programs, one after another ---------- */
+  /*
+   * Results are cached on the server, keyed on the program's code, the target
+   * database and the AI model: an unchanged program is served from the cache
+   * (no AI call) and a changed one is regenerated. Cancel (or leaving the page)
+   * stops the batch: nothing more is sent.
+   */
   const handleStartBatchTransform = useCallback(async () => {
+    const chosen = programs.filter(p => selectedPaths.has(p.path));
+    if (chosen.length === 0) return;
+
+    batchAbortRef.current?.abort();
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+
+    setBatchPaths(chosen.map(p => p.path));
     setStage('transform');
     setBatchTransforming(true);
     setBatchDone(false);
     setBatchError(null);
     setResults({});
 
-    for (let i = 0; i < programs.length; i++) {
-      const program = programs[i];
-      setBatchProgress({ done: i, total: programs.length, current: program.name });
-
-      try {
-        const resp = await fetch('/api/demystifier/transform', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            program_content: program.content,
-            file_path: program.path,
-            repo_url: repoUrl,
-            commit_sha: commitSha,
-            branch,
-            target_lang: targetLang,
-            target_db: targetDb,
-            ...(testingMode && { testing_mode: true }),
-          }),
+    for (let i = 0; i < chosen.length; i++) {
+      if (controller.signal.aborted) {
+        const rest = chosen.slice(i);
+        setResults(prev => {
+          const next = { ...prev };
+          for (const p of rest) next[p.path] = emptyResult(p, 'cancelled', 'Cancelled before it started.');
+          return next;
         });
-
-        if (!resp.ok) {
-          const err = await resp.json().catch(() => ({ error: 'Transform failed' }));
-          throw new Error(err.error || `HTTP ${resp.status}`);
-        }
-
-        const data = await resp.json();
-        const cobolSrc = data.cobol_source || program.content;
-        const modernSrc = data.modern_source || '';
-        const apiCached = data.cached ?? false;
-
-        setResults(prev => ({
-          ...prev,
-          [program.path]: {
-            cobolSource: cobolSrc,
-            modernSource: modernSrc,
-            editedModernSource: modernSrc,
-            fileTree: data.file_tree || [],
-            cached: apiCached,
-            editIndicator: apiCached ? 'Cached' : 'Original',
-            testInput: '',
-            expectedOutput: '',
-            loopRunning: false,
-            loopEvents: [],
-            loopResult: null,
-          },
-        }));
-      } catch (e) {
-        // Store a placeholder result so the tab still appears, but with empty output
-        setResults(prev => ({
-          ...prev,
-          [program.path]: {
-            cobolSource: program.content,
-            modernSource: '',
-            editedModernSource: '',
-            fileTree: [],
-            cached: false,
-            editIndicator: 'Original',
-            testInput: '',
-            expectedOutput: '',
-            loopRunning: false,
-            loopEvents: [],
-            loopResult: null,
-          },
-        }));
-        // Continue transforming remaining programs — don't abort the batch
+        break;
       }
+      const program = chosen[i];
+      setBatchProgress({ done: i, total: chosen.length, current: program.name });
+      const result = await transformProgram(program, controller.signal);
+      setResults(prev => ({ ...prev, [program.path]: result }));
     }
 
-    setBatchProgress({ done: programs.length, total: programs.length, current: '' });
+    if (batchAbortRef.current === controller) batchAbortRef.current = null;
+    setBatchProgress({ done: chosen.length, total: chosen.length, current: '' });
     setBatchTransforming(false);
     setBatchDone(true);
-    setActiveTab(programs[0]?.path || '');
-  }, [programs, repoUrl, commitSha, branch, targetLang, targetDb]);
+    setActiveTab(chosen[0].path);
+  }, [programs, selectedPaths, transformProgram]);
+
+  const handleCancelBatch = useCallback(() => {
+    batchAbortRef.current?.abort();
+  }, []);
+
+  /** Transform one failed or cancelled program again. */
+  const handleRetry = useCallback(async (path: string) => {
+    const program = programs.find(p => p.path === path);
+    if (!program) return;
+    retryAbortRef.current?.abort();
+    const controller = new AbortController();
+    retryAbortRef.current = controller;
+    setRetryingPath(path);
+    const result = await transformProgram(program, controller.signal);
+    if (controller.signal.aborted) return;
+    setResults(prev => ({ ...prev, [path]: result }));
+    setRetryingPath(null);
+  }, [programs, transformProgram]);
+
+  // Leaving the workspace (Back, another product, closing) stops any batch or retry
+  useEffect(() => {
+    return () => {
+      batchAbortRef.current?.abort();
+      retryAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleToggleSelected = useCallback((path: string) => {
+    setSelectedPaths(prev => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+
+  const handleSetAllSelected = useCallback((all: boolean) => {
+    setSelectedPaths(all ? new Set(programs.map(p => p.path)) : new Set());
+  }, [programs]);
+
+  const batchPrograms = useMemo(
+    () => programs.filter(p => batchPaths.includes(p.path)),
+    [programs, batchPaths],
+  );
 
   /* ---------- Transform: edits stay in this browser session ---------- */
 
@@ -794,7 +918,8 @@ export function XformWorkspace({
       {stage === 'transform' && (
         <div className="flex-1 flex flex-col overflow-hidden">
           <TransformStage
-            programs={programs}
+            programs={batchPrograms}
+            skippedCount={skipped.length}
             results={results}
             activeTab={activeTab}
             onTabChange={setActiveTab}
@@ -802,6 +927,9 @@ export function XformWorkspace({
             batchProgress={batchProgress}
             batchDone={batchDone}
             langLabel={langLabel}
+            onCancelBatch={handleCancelBatch}
+            onRetry={handleRetry}
+            retryingPath={retryingPath}
             onModernCodeEdit={handleModernCodeEdit}
             onRevertEdits={handleRevertEdits}
             onProceedToParity={() => setStage('parity')}
@@ -816,6 +944,10 @@ export function XformWorkspace({
         {stage === 'plan' && (
           <PlanStage
             programs={programs}
+            skipped={skipped}
+            selected={selectedPaths}
+            onToggle={handleToggleSelected}
+            onSetAll={handleSetAllSelected}
             onStartBatchTransform={handleStartBatchTransform}
           />
         )}
@@ -861,21 +993,55 @@ export function XformWorkspace({
   );
 }
 
+/** How each program's outcome is shown in the batch progress list. */
+const STATUS_CHIPS: Record<ProgramTransformResult['status'], { icon: string; suffix: string; className: string }> = {
+  done: { icon: '\u2713', suffix: '', className: 'text-[#45c4b0] border-[#45c4b0]/20' },
+  cached: { icon: '\u21BB', suffix: ' (cached)', className: 'text-[#60a5fa] border-[#60a5fa]/20' },
+  failed: { icon: '\u2717', suffix: ' (failed)', className: 'text-[#f87171] border-[#f87171]/30' },
+  cancelled: { icon: '\u2298', suffix: ' (cancelled)', className: 'text-[#7a869a] border-[#2a3140]' },
+};
+
 /* ---------- Plan Stage ---------- */
 
 function PlanStage({
   programs,
+  skipped,
+  selected,
+  onToggle,
+  onSetAll,
   onStartBatchTransform,
 }: {
   programs: ProgramEntry[];
+  skipped: SkippedFile[];
+  selected: Set<string>;
+  onToggle: (path: string) => void;
+  onSetAll: (all: boolean) => void;
   onStartBatchTransform: () => void;
 }) {
+  const selectedCount = programs.filter(p => selected.has(p.path)).length;
+  const allSelected = programs.length > 0 && selectedCount === programs.length;
+
+  const skippedList = skipped.length > 0 && (
+    <div className="bg-[#0c1018] border border-[#1e2736] rounded-xl overflow-hidden mb-6">
+      <div className="px-4 py-2.5 border-b border-[#1e2736] text-[10px] font-semibold text-[#5b6577] uppercase tracking-wider" style={mono}>
+        Not transformed ({skipped.length})
+      </div>
+      {skipped.map(f => (
+        <div key={f.path} className="flex items-center gap-4 px-4 py-2 border-b border-[#1e2736]/50 last:border-b-0">
+          <span className="text-[11px] text-[#7a869a] w-56 truncate" style={mono} title={f.path}>{f.path}</span>
+          <span className="text-[11px] text-[#5b6577]" style={sans}>{f.reason}</span>
+        </div>
+      ))}
+    </div>
+  );
+
   if (programs.length === 0) {
     return (
-      <div className="max-w-4xl mx-auto mt-12 text-center">
-        <p className="text-[13px] text-[#7a869a]" style={sans}>
-          No COBOL program files (.cbl, .cob) found in the repository sources.
+      <div className="max-w-4xl mx-auto mt-12">
+        <p className="text-[13px] text-[#7a869a] text-center mb-6" style={sans}>
+          No COBOL programs found in the repository sources.
         </p>
+        {skippedList}
       </div>
     );
   }
@@ -886,14 +1052,22 @@ function PlanStage({
         Programs to Transform
       </h2>
       <p className="text-[11px] text-[#7a869a] mb-4" style={sans}>
-        All programs will be transformed sequentially. Complexity is computed from LOC, call depth, and SQL density.
+        Choose the programs to transform; they are transformed one after another. Complexity is computed from LOC, call depth, and SQL density.
       </p>
 
-      {/* Read-only summary table */}
       <div className="bg-[#0c1018] border border-[#1e2736] rounded-xl overflow-hidden mb-6">
         <table className="w-full">
           <thead>
             <tr className="border-b border-[#1e2736]">
+              <th className="w-10 pl-4 py-2.5 text-left">
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  onChange={() => onSetAll(!allSelected)}
+                  aria-label={allSelected ? 'Select no programs' : 'Select all programs'}
+                  className="accent-[#45c4b0] cursor-pointer"
+                />
+              </th>
               <th className="text-left px-4 py-2.5 text-[10px] font-semibold text-[#5b6577] uppercase tracking-wider" style={mono}>Program</th>
               <th className="text-left px-4 py-2.5 text-[10px] font-semibold text-[#5b6577] uppercase tracking-wider" style={mono}>Path</th>
               <th className="text-right px-4 py-2.5 text-[10px] font-semibold text-[#5b6577] uppercase tracking-wider" style={mono}>LOC</th>
@@ -904,7 +1078,21 @@ function PlanStage({
           </thead>
           <tbody>
             {programs.map((p) => (
-              <tr key={p.path} className="border-b border-[#1e2736]/50 last:border-b-0">
+              <tr
+                key={p.path}
+                onClick={() => onToggle(p.path)}
+                className={`border-b border-[#1e2736]/50 last:border-b-0 cursor-pointer hover:bg-[#111823] ${selected.has(p.path) ? '' : 'opacity-50'}`}
+              >
+                <td className="w-10 pl-4 py-3">
+                  <input
+                    type="checkbox"
+                    checked={selected.has(p.path)}
+                    onChange={() => onToggle(p.path)}
+                    onClick={e => e.stopPropagation()}
+                    aria-label={`Transform ${p.name}`}
+                    className="accent-[#45c4b0] cursor-pointer"
+                  />
+                </td>
                 <td className="px-4 py-3">
                   <span className="text-[12px] font-semibold text-[#dbe4f0]" style={mono}>{p.name}</span>
                 </td>
@@ -938,13 +1126,19 @@ function PlanStage({
         </table>
       </div>
 
-      <div className="flex justify-end">
+      {skippedList}
+
+      <div className="flex items-center justify-end gap-4">
+        <span className="text-[11px] text-[#5b6577]" style={mono}>
+          {selectedCount} of {programs.length} selected
+        </span>
         <button
           onClick={onStartBatchTransform}
-          className="px-5 py-2 text-[12px] font-semibold rounded-lg bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3db3a0] transition-colors"
+          disabled={selectedCount === 0}
+          className="px-5 py-2 text-[12px] font-semibold rounded-lg bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3db3a0] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           style={mono}
         >
-          Transform All {programs.length} Program{programs.length !== 1 ? 's' : ''}
+          Transform {selectedCount} Program{selectedCount !== 1 ? 's' : ''}
         </button>
       </div>
     </div>
@@ -955,6 +1149,7 @@ function PlanStage({
 
 function TransformStage({
   programs,
+  skippedCount,
   results,
   activeTab,
   onTabChange,
@@ -962,6 +1157,9 @@ function TransformStage({
   batchProgress,
   batchDone,
   langLabel,
+  onCancelBatch,
+  onRetry,
+  retryingPath,
   onModernCodeEdit,
   onRevertEdits,
   onProceedToParity,
@@ -970,6 +1168,7 @@ function TransformStage({
   onRunLoop,
 }: {
   programs: ProgramEntry[];
+  skippedCount: number;
   results: Record<string, ProgramTransformResult>;
   activeTab: string;
   onTabChange: (path: string) => void;
@@ -977,6 +1176,9 @@ function TransformStage({
   batchProgress: { done: number; total: number; current: string };
   batchDone: boolean;
   langLabel: string;
+  onCancelBatch: () => void;
+  onRetry: (path: string) => void;
+  retryingPath: string | null;
   onModernCodeEdit: (code: string) => void;
   onRevertEdits: () => void;
   onProceedToParity: () => void;
@@ -1031,23 +1233,27 @@ function TransformStage({
         <p className="text-[11px] text-[#5b6577]" style={mono}>
           {batchProgress.done} / {batchProgress.total} complete
         </p>
+        <button
+          onClick={onCancelBatch}
+          className="mt-4 px-4 py-1.5 text-[11px] font-semibold rounded-md border border-[#2a3140] text-[#9fb0c6] hover:text-[#e6edf7] hover:border-[#f87171] transition-colors"
+          style={mono}
+          title="Stop the batch: nothing more is sent"
+        >
+          Cancel
+        </button>
 
         {/* Completed tabs preview */}
         {batchProgress.done > 0 && (
           <div className="mt-6 flex flex-wrap gap-2 justify-center">
             {programs.slice(0, batchProgress.done).map(p => {
-              const wasCached = results[p.path]?.cached;
+              const chip = STATUS_CHIPS[results[p.path]?.status ?? 'done'];
               return (
                 <span
                   key={p.path}
-                  className={`px-3 py-1 text-[10px] rounded-md border ${
-                    wasCached
-                      ? 'bg-[#182233] text-[#60a5fa] border-[#60a5fa]/20'
-                      : 'bg-[#182233] text-[#45c4b0] border-[#45c4b0]/20'
-                  }`}
+                  className={`px-3 py-1 text-[10px] rounded-md border bg-[#182233] ${chip.className}`}
                   style={mono}
                 >
-                  {wasCached ? '\u21BB' : '\u2713'} {p.name}{wasCached ? ' (cached)' : ''}
+                  {chip.icon} {p.name}{chip.suffix}
                 </span>
               );
             })}
@@ -1080,8 +1286,29 @@ function TransformStage({
     Original: { bg: 'bg-[#45c4b0]/10', border: 'border-[#45c4b0]/30', text: 'text-[#45c4b0]' },
     Cached: { bg: 'bg-[#60a5fa]/10', border: 'border-[#60a5fa]/30', text: 'text-[#60a5fa]' },
     Edited: { bg: 'bg-[#fbbf24]/10', border: 'border-[#fbbf24]/30', text: 'text-[#fbbf24]' },
+    Failed: { bg: 'bg-[#f87171]/10', border: 'border-[#f87171]/30', text: 'text-[#f87171]' },
+    Cancelled: { bg: 'bg-[#5b6577]/10', border: 'border-[#5b6577]/30', text: 'text-[#7a869a]' },
   };
-  const ic = indicatorColors[activeResult.editIndicator];
+  const notTransformed = activeResult.status === 'failed' || activeResult.status === 'cancelled';
+  const badge = activeResult.status === 'failed' ? 'Failed'
+    : activeResult.status === 'cancelled' ? 'Cancelled'
+    : activeResult.editIndicator;
+  const ic = indicatorColors[badge];
+
+  // e.g. "5 done · 1 failed · 3 not transformed"
+  const counts = { done: 0, failed: 0, cancelled: 0 };
+  for (const p of programs) {
+    const st = results[p.path]?.status;
+    if (st === 'done' || st === 'cached') counts.done++;
+    else if (st === 'failed') counts.failed++;
+    else if (st === 'cancelled') counts.cancelled++;
+  }
+  const summary = [
+    `${counts.done} done`,
+    counts.failed ? `${counts.failed} failed` : '',
+    counts.cancelled ? `${counts.cancelled} cancelled` : '',
+    skippedCount ? `${skippedCount} not transformed` : '',
+  ].filter(Boolean).join(' \u00B7 ');
 
   return (
     <div className="flex flex-col h-full">
@@ -1093,6 +1320,8 @@ function TransformStage({
             const isActive = p.path === activeTab;
             const pResult = results[p.path];
             const isEdited = pResult?.editIndicator === 'Edited';
+            const isFailed = pResult?.status === 'failed';
+            const isCancelled = pResult?.status === 'cancelled';
             return (
               <button
                 key={p.path}
@@ -1109,17 +1338,20 @@ function TransformStage({
               >
                 {p.name}
                 {isEdited && <span className="ml-1.5 text-[#fbbf24]">{'\u2022'}</span>}
+                {isFailed && <span className="ml-1.5 text-[#f87171]" aria-label="failed">{'\u2717'}</span>}
+                {isCancelled && <span className="ml-1.5 text-[#7a869a]" aria-label="cancelled">{'\u2298'}</span>}
               </button>
             );
           })}
         </div>
         <div className="flex items-center gap-3">
+          <span className="text-[10px] text-[#5b6577] whitespace-nowrap" style={mono}>{summary}</span>
           <span
             className={`text-[9px] font-semibold px-2 py-0.5 rounded-full border ${ic.bg} ${ic.border} ${ic.text}`}
             style={mono}
             title={activeResult.editIndicator === 'Edited' ? 'Your edits stay in this browser tab only; they are not saved or shared' : undefined}
           >
-            {activeResult.editIndicator}{activeResult.cached && activeResult.editIndicator === 'Cached' ? ' (from cache)' : ''}
+            {badge}{activeResult.cached && badge === 'Cached' ? ' (from cache)' : ''}
           </span>
           {activeResult.editIndicator === 'Edited' && (
             <button
@@ -1176,7 +1408,25 @@ function TransformStage({
           </div>
         </div>
 
+        {/* RIGHT when not transformed: the reason and Retry */}
+        {notTransformed && (
+          <div className="flex-1 flex flex-col items-center justify-center min-w-0 gap-3 px-6 text-center bg-[#0a0e14]">
+            <span className={`text-[13px] ${activeResult.status === 'failed' ? 'text-[#f87171]' : 'text-[#7a869a]'}`} style={mono}>
+              {activeResult.status === 'failed' ? '\u2717' : '\u2298'} {activeResult.error}
+            </span>
+            <button
+              onClick={() => onRetry(activeTab)}
+              disabled={retryingPath === activeTab}
+              className="px-4 py-1.5 text-[11px] font-semibold rounded-md bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3db3a0] transition-colors disabled:opacity-50"
+              style={mono}
+            >
+              {retryingPath === activeTab ? 'Transforming\u2026' : 'Retry'}
+            </button>
+          </div>
+        )}
+
         {/* RIGHT: Modern Output (editable, CodeFlux-style) */}
+        {!notTransformed && (
         <div className="flex-1 flex flex-col min-w-0">
           {/* File tab bar */}
           <div className="flex items-center justify-between bg-[#0c1018] border-b border-[#1e2736] shrink-0" style={{ minHeight: 36 }}>
@@ -1252,6 +1502,7 @@ function TransformStage({
             />
           </div>
         </div>
+        )}
       </div>
 
       {/* ── Results panel (below the code) ─────────────── */}
