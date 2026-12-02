@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Yumesorai Java standard: SpotBugs / Find Security Bugs exclusions.
+
+  Excluded here: informational markers, and findings the standard already prevents
+  another way. Each entry says why. Excluded markers are listed for manual review in
+  the verification report instead (like "security hotspots" in SonarQube).
+-->
+<FindBugsFilter>
+    <!-- SPRING_ENDPOINT marks every Spring controller as an endpoint to review; it is
+         not a defect. Endpoints are listed in the verification report for review. -->
+    <Match>
+        <Bug pattern="SPRING_ENDPOINT"/>
+    </Match>
+
+    <!-- CRLF_INJECTION_LOGS: a value with line breaks could forge extra log lines. Every
+         generated project logs as structured JSON (logging.structured.format.* = ecs,
+         set by the platform), which escapes CR and LF inside each value, so a value
+         can never start a new log line. -->
+    <Match>
+        <Bug pattern="CRLF_INJECTION_LOGS"/>
+    </Match>
+
+    <!-- EI_EXPOSE_REP2 on Spring beans: controllers, services, repositories and
+         configuration classes keep the beans Spring injects through their constructors
+         (constructor injection, required by the standard). Those objects are shared
+         singletons by design. Records and other classes are still checked. -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP2"/>
+        <Package name="~.*\.(controller|service|repository|config|batch)(\..*)?"/>
+    </Match>
+</FindBugsFilter>

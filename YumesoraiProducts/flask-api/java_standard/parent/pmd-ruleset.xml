@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Yumesorai Java standard: PMD rules.
+
+  PMD's quickstart rules, with one change so PMD agrees with Google Java Style (which
+  Checkstyle enforces): test method names may use underscores to separate the parts
+  of a name, e.g. transfer_insufficientFunds_isRejected. Every other rule is unchanged.
+-->
+<ruleset name="Yumesorai Java standard"
+         xmlns="http://pmd.sourceforge.net/ruleset/2.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://pmd.sourceforge.net/ruleset/2.0.0 https://pmd.sourceforge.io/ruleset_2_0_0.xsd">
+    <description>PMD quickstart rules, aligned with Google Java Style for test names.</description>
+
+    <rule ref="rulesets/java/quickstart.xml">
+        <exclude name="MethodNamingConventions"/>
+    </rule>
+
+    <rule ref="category/java/codestyle.xml/MethodNamingConventions">
+        <properties>
+            <property name="junit5TestPattern" value="[a-z][a-zA-Z0-9]*(_[a-zA-Z0-9]+)*"/>
+            <property name="junit4TestPattern" value="[a-z][a-zA-Z0-9]*(_[a-zA-Z0-9]+)*"/>
+        </properties>
+    </rule>
+</ruleset>

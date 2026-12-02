@@ -31,16 +31,24 @@ def _content_dir() -> str:
 
 
 def content_key(owner: str, repo: str, file_path: str, program_content: str,
-                target_lang: str, target_db: str, model_id: str) -> str:
-    """Stable key for one transformation input."""
-    payload = json.dumps({
+                target_lang: str, target_db: str, model_id: str,
+                result_version: str | None = None) -> str:
+    """Stable key for one transformation input.
+
+    ``result_version`` names the standard/prompt a result was made under; when it
+    changes, old results are no longer served. Without it, keys stay as before.
+    """
+    fields = {
         "repo": f"{owner}/{repo}".lower(),
         "path": file_path,
         "code": hashlib.sha256(program_content.encode("utf-8")).hexdigest(),
         "lang": target_lang,
         "db": target_db,
         "model": model_id,
-    }, sort_keys=True)
+    }
+    if result_version:
+        fields["version"] = result_version
+    payload = json.dumps(fields, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
