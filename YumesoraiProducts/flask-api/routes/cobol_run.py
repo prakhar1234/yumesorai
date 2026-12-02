@@ -1,4 +1,4 @@
-"""Routes for compiling and running COBOL programs via Docker."""
+"""Routes for compiling and running COBOL programs (in the sandbox)."""
 
 import logging
 import os
@@ -6,15 +6,13 @@ import tempfile
 
 from flask import Blueprint, jsonify, request
 
-from services.code_runner import CobolRunner
+from services.code_runner import get_runner
 from services.transform_errors import RUNTIME_UNAVAILABLE
 from services.user_errors import user_error
 
 logger = logging.getLogger(__name__)
 
 cobol_run_bp = Blueprint("cobol_run", __name__)
-
-_runner = CobolRunner()
 
 
 @cobol_run_bp.route("/api/cobol/run", methods=["POST"])
@@ -39,8 +37,9 @@ def cobol_run():
     test_input = data.get("test_input", "")
 
     work_dir = tempfile.mkdtemp(prefix="cobol_run_")
+    runner = get_runner("cobol")
     try:
-        build = _runner.build(cobol_source, work_dir)
+        build = runner.build(cobol_source, work_dir)
         if build.environment_missing:
             return jsonify(RUNTIME_UNAVAILABLE), 503
         if not build.success:
@@ -51,7 +50,7 @@ def cobol_run():
                 "build_errors": build.errors,
             })
 
-        result = _runner.run(work_dir, test_input)
+        result = runner.run(work_dir, test_input)
         return jsonify({
             "success": result.success,
             "stdout": result.stdout,
@@ -64,6 +63,7 @@ def cobol_run():
         return jsonify(payload), status
 
     finally:
+        runner.close()
         # Best-effort cleanup
         try:
             import shutil

@@ -1,0 +1,240 @@
+// === FILE: src/main/resources/application.properties ===
+spring.application.name=seed
+spring.datasource.url=jdbc:postgresql://${DB_HOST}:5432/${DB_NAME}
+spring.datasource.username=${DB_USERNAME}
+spring.datasource.password=${DB_PASSWORD}
+// === FILE: src/main/java/com/example/paycalc/Application.java ===
+package com.example.paycalc;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+/** Entry point of the PAYCALC service. */
+@SpringBootApplication
+public class Application {
+  /** Starts the service. */
+  public static void main(String[] args) {
+    SpringApplication.run(Application.class, args);
+  }
+}
+// === FILE: src/main/java/com/example/paycalc/model/Employee.java ===
+package com.example.paycalc.model;
+
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import java.math.BigDecimal;
+
+/** Employee record (COBOL copybook EMPREC). */
+@Entity
+public class Employee {
+  @Id private Long id;
+  private String name;
+  private BigDecimal hourlyRate;
+  private BigDecimal hoursWorked;
+
+  /** For JPA. */
+  protected Employee() {}
+
+  /** Creates an employee. */
+  public Employee(Long id, String name, BigDecimal hourlyRate, BigDecimal hoursWorked) {
+    this.id = id;
+    this.name = name;
+    this.hourlyRate = hourlyRate;
+    this.hoursWorked = hoursWorked;
+  }
+
+  public Long getId() {
+    return id;
+  }
+
+  public String getName() {
+    return name;
+  }
+
+  public BigDecimal getHourlyRate() {
+    return hourlyRate;
+  }
+
+  public BigDecimal getHoursWorked() {
+    return hoursWorked;
+  }
+}
+// === FILE: src/main/java/com/example/paycalc/repository/EmployeeRepository.java ===
+package com.example.paycalc.repository;
+
+import com.example.paycalc.model.Employee;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+/** Employee storage. */
+public interface EmployeeRepository extends JpaRepository<Employee, Long> {}
+// === FILE: src/main/java/com/example/paycalc/service/PayService.java ===
+package com.example.paycalc.service;
+
+import com.example.paycalc.dto.PayResponse;
+import com.example.paycalc.model.Employee;
+import com.example.paycalc.repository.EmployeeRepository;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Optional;
+import org.springframework.stereotype.Service;
+
+/** Pay calculation (COBOL paragraph CALC-PARA). */
+@Service
+public class PayService {
+  private static final BigDecimal STANDARD_HOURS = new BigDecimal("40");
+  private static final BigDecimal OVERTIME_FACTOR = new BigDecimal("1.5");
+
+  private final EmployeeRepository employees;
+
+  /** Creates the service. */
+  public PayService(EmployeeRepository employees) {
+    this.employees = employees;
+  }
+
+  /** Pay for the hours worked; hours over 40 are paid at 1.5 times the rate. */
+  public BigDecimal computePay(BigDecimal hours, BigDecimal rate) {
+    if (hours.compareTo(STANDARD_HOURS) <= 0) {
+      return hours.multiply(rate).setScale(2, RoundingMode.HALF_UP);
+    }
+    BigDecimal overtime = hours.subtract(STANDARD_HOURS);
+    return STANDARD_HOURS
+        .multiply(rate)
+        .add(overtime.multiply(rate).multiply(OVERTIME_FACTOR))
+        .setScale(2, RoundingMode.HALF_UP);
+  }
+
+  /** Pay of one employee, if found. */
+  public Optional<PayResponse> payFor(Long id) {
+    return employees
+        .findById(id)
+        .map(
+            (Employee e) ->
+                new PayResponse(e.getName(), computePay(e.getHoursWorked(), e.getHourlyRate())));
+  }
+}
+// === FILE: src/main/java/com/example/paycalc/dto/PayResponse.java ===
+package com.example.paycalc.dto;
+
+import java.math.BigDecimal;
+
+/** Pay result for one employee. */
+public record PayResponse(String name, BigDecimal pay) {}
+// === FILE: src/main/java/com/example/paycalc/controller/PayController.java ===
+package com.example.paycalc.controller;
+
+import com.example.paycalc.dto.PayResponse;
+import com.example.paycalc.service.PayService;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+/** REST endpoint for pay results. */
+@RestController
+@RequestMapping("/api/pay")
+public class PayController {
+  private final PayService payService;
+
+  /** Creates the controller. */
+  public PayController(PayService payService) {
+    this.payService = payService;
+  }
+
+  /** Pay of one employee. */
+  @GetMapping("/{id}")
+  public ResponseEntity<PayResponse> pay(@PathVariable Long id) {
+    return payService.payFor(id).map(ResponseEntity::ok).orElse(ResponseEntity.notFound().build());
+  }
+}
+// === FILE: src/test/java/com/example/paycalc/service/PayServiceTest.java ===
+package com.example.paycalc.service;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+
+import com.example.paycalc.repository.EmployeeRepository;
+import java.math.BigDecimal;
+import org.junit.jupiter.api.Test;
+
+class PayServiceTest {
+  private final PayService service = new PayService(mock(EmployeeRepository.class));
+
+  @Test
+  void regularHours() {
+    assertThat(service.computePay(new BigDecimal("40"), new BigDecimal("10.00")))
+        .isEqualByComparingTo("400.00");
+  }
+
+  @Test
+  void overtimeIsPaidAtOneAndHalfTimes() {
+    assertThat(service.computePay(new BigDecimal("45"), new BigDecimal("20.00")))
+        .isEqualByComparingTo("950.00");
+  }
+
+  @Test
+  void fractionalHoursAreRounded() {
+    assertThat(service.computePay(new BigDecimal("12.5"), new BigDecimal("8.00")))
+        .isEqualByComparingTo("100.00");
+  }
+}
+// === FILE: src/test/java/com/example/paycalc/controller/PayControllerTest.java ===
+package com.example.paycalc.controller;
+
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.example.paycalc.dto.PayResponse;
+import com.example.paycalc.service.PayService;
+import java.math.BigDecimal;
+import java.util.Optional;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.web.servlet.MockMvc;
+
+@WebMvcTest(PayController.class)
+class PayControllerTest {
+  @Autowired private MockMvc mvc;
+
+  @MockitoBean private PayService payService;
+
+  @Test
+  void returnsPay() throws Exception {
+    when(payService.payFor(1L))
+        .thenReturn(Optional.of(new PayResponse("Ann", new BigDecimal("400.00"))));
+    mvc.perform(get("/api/pay/1"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.name").value("Ann"));
+  }
+
+  @Test
+  void unknownEmployee_isNotFound() throws Exception {
+    when(payService.payFor(2L)).thenReturn(Optional.empty());
+    mvc.perform(get("/api/pay/2")).andExpect(status().isNotFound());
+  }
+}
+// === FILE: src/test/java/com/example/paycalc/repository/EmployeeRepositoryTest.java ===
+package com.example.paycalc.repository;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.example.paycalc.model.Employee;
+import java.math.BigDecimal;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest;
+
+@DataJpaTest
+class EmployeeRepositoryTest {
+  @Autowired private EmployeeRepository employees;
+
+  @Test
+  void savesAndFinds() {
+    employees.save(new Employee(7L, "Bo", new BigDecimal("12.50"), new BigDecimal("10")));
+    assertThat(employees.findById(7L)).isPresent();
+  }
+}

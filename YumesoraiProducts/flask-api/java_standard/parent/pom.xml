@@ -61,6 +61,9 @@
         <coverage.branch.minimum>0.70</coverage.branch.minimum>
         <mutation.threshold>60</mutation.threshold>
         <vulnerability.failOnCvss>0</vulnerability.failOnCvss>
+        <!-- true: any Error Prone warning, Checkstyle, SpotBugs or PMD finding fails the build.
+             The platform's sandbox sets it to false so one build reports every finding. -->
+        <yumesorai.gates.failOnFindings>true</yumesorai.gates.failOnFindings>
     </properties>
 
     <dependencyManagement>
@@ -127,7 +130,7 @@
                     <parameters>true</parameters>
                     <!-- strict: Error Prone warnings (e.g. EqualsIncompatibleType) and compiler
                          warnings fail the build -->
-                    <failOnWarning>true</failOnWarning>
+                    <failOnWarning>${yumesorai.gates.failOnFindings}</failOnWarning>
                     <compilerArgs>
                         <arg>-XDcompilePolicy=simple</arg>
                         <arg>--should-stop=ifError=FLOW</arg>
@@ -186,7 +189,7 @@
                 <configuration>
                     <configLocation>google_checks.xml</configLocation>
                     <consoleOutput>true</consoleOutput>
-                    <failOnViolation>true</failOnViolation>
+                    <failOnViolation>${yumesorai.gates.failOnFindings}</failOnViolation>
                     <violationSeverity>warning</violationSeverity>
                     <includeTestSourceDirectory>true</includeTestSourceDirectory>
                 </configuration>
@@ -209,7 +212,7 @@
                 <configuration>
                     <effort>Max</effort>
                     <threshold>Low</threshold>
-                    <failOnError>true</failOnError>
+                    <failOnError>${yumesorai.gates.failOnFindings}</failOnError>
                     <!-- informational markers only; see the file for the reasons -->
                     <excludeFilterFile>${project.basedir}/yumesorai-java-parent/spotbugs-exclude.xml</excludeFilterFile>
                     <plugins>
@@ -241,6 +244,7 @@
                         <ruleset>${project.basedir}/yumesorai-java-parent/pmd-ruleset.xml</ruleset>
                     </rulesets>
                     <failurePriority>2</failurePriority>
+                    <failOnViolation>${yumesorai.gates.failOnFindings}</failOnViolation>
                     <printFailingErrors>true</printFailingErrors>
                     <targetJdk>${java.version}</targetJdk>
                     <includeTests>true</includeTests>
@@ -256,12 +260,32 @@
                 </executions>
             </plugin>
 
-            <!-- SBOM (CycloneDX) on every build: Spring Boot's managed execution writes
-                 target/classes/META-INF/sbom/application.cdx.json (PCI DSS 6.3.2 inventory) -->
+            <!-- SBOM (CycloneDX) on every build: target/classes/META-INF/sbom/application.cdx.json
+                 (PCI DSS 6.3.2 inventory). makeBom instead of Spring Boot's makeAggregateBom, which
+                 Maven skips in offline builds (projects are single-module, so the result is the same). -->
             <plugin>
                 <groupId>org.cyclonedx</groupId>
                 <artifactId>cyclonedx-maven-plugin</artifactId>
                 <version>${cyclonedx-plugin.version}</version>
+                <executions>
+                    <execution>
+                        <id>default</id>
+                        <phase>none</phase>
+                    </execution>
+                    <execution>
+                        <id>sbom</id>
+                        <phase>generate-resources</phase>
+                        <goals>
+                            <goal>makeBom</goal>
+                        </goals>
+                        <configuration>
+                            <projectType>application</projectType>
+                            <outputDirectory>${project.build.outputDirectory}/META-INF/sbom</outputDirectory>
+                            <outputFormat>json</outputFormat>
+                            <outputName>application.cdx</outputName>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
 
             <!-- Coverage measurement (thresholds are enforced in the strict profile) -->

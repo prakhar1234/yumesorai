@@ -8,7 +8,7 @@ import time
 
 from flask import Blueprint, jsonify, request
 
-from services.code_runner import CobolRunner, get_runner
+from services.code_runner import SandboxSession, get_runner
 from services.transform_errors import RUNTIME_UNAVAILABLE
 from services.user_errors import user_error
 
@@ -18,11 +18,15 @@ perf_benchmark_bp = Blueprint("perf_benchmark", __name__)
 
 
 def _timed_run(runner, work_dir: str, test_input: str) -> tuple:
-    """Run a program and return (RunResult, elapsed_ms)."""
+    """Run a program and return (RunResult, elapsed_ms).
+
+    The time measured inside the sandbox is used when available, so network
+    round trips to the sandbox do not count."""
     start = time.perf_counter()
     result = runner.run(work_dir, test_input)
     elapsed_ms = (time.perf_counter() - start) * 1000
-    return result, elapsed_ms
+    inside = getattr(result, "elapsed_ms", None)
+    return result, inside if inside is not None else elapsed_ms
 
 
 @perf_benchmark_bp.route("/api/perf-eval/benchmark", methods=["POST"])
@@ -58,11 +62,14 @@ def perf_benchmark():
     test_input = data.get("test_input", "")
     iterations = min(max(int(data.get("iterations", 5)), 1), 20)
 
-    cobol_runner = CobolRunner()
     try:
-        modern_runner = get_runner(target_lang)
+        get_runner(target_lang)  # validates the language id
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
+    # Both programs run in one sandbox
+    session = SandboxSession()
+    cobol_runner = get_runner("cobol", session)
+    modern_runner = get_runner(target_lang, session)
 
     cobol_dir = tempfile.mkdtemp(prefix="bench_cobol_")
     modern_dir = tempfile.mkdtemp(prefix="bench_modern_")
@@ -144,5 +151,6 @@ def perf_benchmark():
         return jsonify(payload), status
 
     finally:
+        session.close()
         shutil.rmtree(cobol_dir, ignore_errors=True)
         shutil.rmtree(modern_dir, ignore_errors=True)

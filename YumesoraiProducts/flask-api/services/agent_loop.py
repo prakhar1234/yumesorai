@@ -317,6 +317,7 @@ def run_transform_loop(
         # Runs on every exit: normal end, an error, or the client disconnecting
         # (the generator is closed), so the keep-alive never outlives the run.
         keeper.stop()
+        runner.close()  # ends the sandbox
         for work_dir in work_dirs:
             _cleanup(work_dir)
 

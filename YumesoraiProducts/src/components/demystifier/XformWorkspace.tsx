@@ -158,6 +158,45 @@ interface ProgramTransformResult {
   status: 'done' | 'cached' | 'failed' | 'cancelled';
   /** Short, safe message when the status is failed or cancelled */
   error?: string;
+  /** Standards check of the delivered project (Java), run in the sandbox */
+  verify?: VerifyState;
+}
+
+interface VerifyFinding {
+  file: string;
+  line: number | null;
+  rule: string;
+  message: string;
+}
+
+interface VerifyGate {
+  id: string;
+  label: string;
+  status: 'passed' | 'failed' | 'not_run';
+  count: number;
+  findings: VerifyFinding[];
+  run?: number;
+  advisory?: number;
+  components?: number | null;
+}
+
+interface VerifyReport {
+  status: 'passed' | 'failed' | 'error';
+  gates: VerifyGate[];
+  coverage_line_pct: number | null;
+  formatting: { applied: boolean; files_changed: number; error: string | null };
+  formatted_source: string | null;
+  timing_s: { sandbox_start: number; build: number; total: number };
+  cached?: boolean;
+}
+
+interface VerifyState {
+  running: boolean;
+  step: string;
+  report: VerifyReport | null;
+  error: string | null;
+  /** The code that was checked (to show when the editor has changed since) */
+  source: string;
 }
 
 const mono = { fontFamily: "'IBM Plex Mono', monospace" };
@@ -757,6 +796,103 @@ export function XformWorkspace({
     };
   }, []);
 
+  /* ---------- Standards check: format + every gate, in the sandbox (Java) ---------- */
+
+  const verifyAbortRef = useRef<AbortController | null>(null);
+
+  const handleVerify = useCallback(async () => {
+    const result = results[activeTab];
+    if (!result) return;
+    const tabPath = activeTab;
+    const source = result.editedModernSource || result.modernSource;
+    const setVerify = (v: Partial<VerifyState>) =>
+      setResults(prev => {
+        const current = prev[tabPath];
+        if (!current) return prev;
+        const base: VerifyState = current.verify || { running: false, step: '', report: null, error: null, source: '' };
+        return { ...prev, [tabPath]: { ...current, verify: { ...base, ...v } } };
+      });
+
+    if (verifyAbortRef.current) verifyAbortRef.current.abort();
+    const controller = new AbortController();
+    verifyAbortRef.current = controller;
+    setVerify({ running: true, step: 'Starting...', report: null, error: null, source });
+
+    try {
+      const resp = await fetch('/api/demystifier/transform/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modern_source: source }),
+        signal: controller.signal,
+      });
+      if (!resp.ok || !resp.body) {
+        const err = await resp.json().catch(() => ({ error: 'The standards check failed. Please try again.' }));
+        setVerify({ error: err.error || 'The standards check failed. Please try again.' });
+        return;
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const handle = (line: string) => {
+        if (!line.trim()) return;
+        try {
+          const event = JSON.parse(line);
+          if (event.type === 'status') setVerify({ step: event.message || '' });
+          else if (event.type === 'result') setVerify({ report: event.report as VerifyReport });
+          else if (event.type === 'error') setVerify({ error: event.error || event.message || 'The standards check failed.' });
+        } catch {
+          // skip malformed lines
+        }
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        lines.forEach(handle);
+      }
+      handle(buffer);
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') return;
+      setVerify({ error: 'The standards check failed. Please try again.' });
+    } finally {
+      if (!controller.signal.aborted) setVerify({ running: false });
+    }
+  }, [activeTab, results]);
+
+  /** Use the code exactly as the standard formatted it (shown as Edited; Revert undoes it). */
+  const handleApplyFormatting = useCallback(() => {
+    setResults(prev => {
+      const current = prev[activeTab];
+      const formatted = current?.verify?.report?.formatted_source;
+      if (!current || !formatted || !current.verify?.report) return prev;
+      return {
+        ...prev,
+        [activeTab]: {
+          ...current,
+          editedModernSource: formatted,
+          editIndicator: 'Edited',
+          verify: {
+            ...current.verify,
+            source: formatted,
+            report: {
+              ...current.verify.report,
+              formatted_source: null,
+              formatting: { ...current.verify.report.formatting, files_changed: 0 },
+            },
+          },
+        },
+      };
+    });
+  }, [activeTab]);
+
+  useEffect(() => {
+    return () => {
+      if (verifyAbortRef.current) verifyAbortRef.current.abort();
+    };
+  }, []);
+
   /* ---------- Parity: compare expected vs actual output ---------- */
 
   const handleRunParity = useCallback(() => {
@@ -941,6 +1077,8 @@ export function XformWorkspace({
             onTestInputChange={handleTestInputChange}
             onExpectedOutputChange={handleExpectedOutputChange}
             onRunLoop={handleRunLoop}
+            onVerify={handleVerify}
+            onApplyFormatting={handleApplyFormatting}
           />
         </div>
       )}
@@ -1171,6 +1309,8 @@ function TransformStage({
   onTestInputChange,
   onExpectedOutputChange,
   onRunLoop,
+  onVerify,
+  onApplyFormatting,
 }: {
   programs: ProgramEntry[];
   skippedCount: number;
@@ -1190,6 +1330,8 @@ function TransformStage({
   onTestInputChange: (v: string) => void;
   onExpectedOutputChange: (v: string) => void;
   onRunLoop: () => void;
+  onVerify: () => void;
+  onApplyFormatting: () => void;
 }) {
   const activeResult = results[activeTab] || null;
   const activeProgram = programs.find(p => p.path === activeTab);
@@ -1677,8 +1819,171 @@ function TransformStage({
               </div>
             )}
           </div>
+
+          {/* Right: Standards check (projects built on the Yumesorai Java standard) */}
+          {activeResult.fileTree.includes('yumesorai-java-parent/pom.xml') && (
+            <StandardsPanel
+              verify={activeResult.verify}
+              currentSource={activeResult.editedModernSource || activeResult.modernSource}
+              onVerify={onVerify}
+              onApplyFormatting={onApplyFormatting}
+            />
+          )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/* ---------- Standards check panel ---------- */
+
+const GATE_STYLE: Record<VerifyGate['status'], { icon: string; color: string }> = {
+  passed: { icon: '✓', color: '#4ade80' },
+  failed: { icon: '✗', color: '#f87171' },
+  not_run: { icon: '–', color: '#5b6577' },
+};
+
+function StandardsPanel({
+  verify,
+  currentSource,
+  onVerify,
+  onApplyFormatting,
+}: {
+  verify: VerifyState | undefined;
+  currentSource: string;
+  onVerify: () => void;
+  onApplyFormatting: () => void;
+}) {
+  const [openGate, setOpenGate] = useState<string | null>(null);
+  const report = verify?.report || null;
+  const stale = !!report && !verify?.running && verify?.source !== currentSource;
+  const failing = report ? report.gates.filter(g => g.status === 'failed').length : 0;
+
+  return (
+    <div className="w-[380px] shrink-0 px-4 py-3 max-h-[220px] overflow-y-auto">
+      <div className="flex items-center justify-between mb-2">
+        <span className="text-[10px] text-[#5b6577] uppercase tracking-wider font-semibold" style={mono}>
+          Standards Check
+        </span>
+        {!verify?.running && (
+          <button
+            onClick={onVerify}
+            className="px-3 py-1 text-[10px] font-semibold rounded-md bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3bb09e] transition-colors"
+            style={mono}
+          >
+            {report ? 'Check again' : 'Verify'}
+          </button>
+        )}
+      </div>
+
+      {!verify && (
+        <p className="text-[10px] text-[#7a869a] leading-relaxed" style={sans}>
+          Builds this project in an isolated sandbox and runs every check of the Yumesorai Java
+          standard: compile, Error Prone, tests, architecture rules, Google style, SpotBugs, PMD
+          and the SBOM. Takes about a minute.
+        </p>
+      )}
+
+      {verify?.running && (
+        <div className="flex items-center gap-2 p-2 bg-[#111823] border border-[#232c3c] rounded-md">
+          <div className="w-3.5 h-3.5 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin shrink-0" />
+          <span className="text-[10px] text-[#9fb0c6]" style={mono}>{verify.step || 'Working...'}</span>
+        </div>
+      )}
+
+      {verify?.error && !verify.running && (
+        <p className="text-[10px] text-[#f87171]" style={sans}>{verify.error}</p>
+      )}
+
+      {report && !verify?.running && (
+        <div>
+          <div className={`flex items-center gap-2 px-2 py-1.5 mb-2 rounded-md border ${
+            report.status === 'passed' ? 'bg-[#4ade80]/10 border-[#4ade80]/30' : 'bg-[#f87171]/10 border-[#f87171]/30'
+          }`}>
+            <span className="text-[11px] font-semibold" style={{ ...mono, color: report.status === 'passed' ? '#4ade80' : '#f87171' }}>
+              {report.status === 'passed'
+                ? 'All checks passed'
+                : report.status === 'error'
+                  ? 'The build could not finish'
+                  : `${failing} check${failing !== 1 ? 's' : ''} failed`}
+            </span>
+            <span className="text-[9px] text-[#7a869a] ml-auto" style={mono}>
+              {report.cached ? 'saved result' : `${Math.round(report.timing_s.total)} s`}
+            </span>
+          </div>
+
+          {stale && (
+            <p className="text-[9px] text-[#fbbf24] mb-2" style={sans}>
+              The code has changed since this check. Check again to verify the current code.
+            </p>
+          )}
+
+          {report.formatted_source && !stale && (
+            <div className="flex items-center gap-2 mb-2">
+              <span className="text-[9px] text-[#9fb0c6]" style={sans}>
+                {report.formatting.files_changed} file{report.formatting.files_changed !== 1 ? 's' : ''} reformatted (google-java-format)
+              </span>
+              <button
+                onClick={onApplyFormatting}
+                className="ml-auto px-2 py-0.5 text-[9px] rounded border border-[#45c4b0]/40 text-[#45c4b0] hover:bg-[#45c4b0]/10"
+                style={mono}
+              >
+                Apply formatting
+              </button>
+            </div>
+          )}
+
+          <ul className="space-y-0.5">
+            {report.gates.map(g => {
+              const style = GATE_STYLE[g.status];
+              const open = openGate === g.id && g.findings.length > 0;
+              return (
+                <li key={g.id}>
+                  <button
+                    onClick={() => setOpenGate(open ? null : g.id)}
+                    className={`w-full flex items-center gap-2 text-left px-1 py-0.5 rounded ${
+                      g.findings.length ? 'hover:bg-[#111823] cursor-pointer' : 'cursor-default'
+                    }`}
+                  >
+                    <span className="w-3 text-[11px]" style={{ color: style.color }}>{style.icon}</span>
+                    <span className="flex-1 text-[10px] text-[#9fb0c6]" style={sans}>{g.label}</span>
+                    <span className="text-[9px]" style={{ ...mono, color: style.color }}>
+                      {g.status === 'failed'
+                        ? `${g.count} issue${g.count !== 1 ? 's' : ''}`
+                        : g.status === 'not_run'
+                          ? 'not run'
+                          : g.run !== undefined
+                            ? `${g.run} run`
+                            : g.components
+                              ? `${g.components} parts`
+                              : 'ok'}
+                    </span>
+                  </button>
+                  {open && (
+                    <ul className="ml-5 mt-0.5 mb-1 space-y-1">
+                      {g.findings.map((f, i) => (
+                        <li key={i} className="text-[9px] leading-snug" style={mono}>
+                          <span className="text-[#60a5fa]">{f.file.split('/').pop()}{f.line ? `:${f.line}` : ''}</span>
+                          <span className="text-[#fbbf24] ml-1">{f.rule}</span>
+                          <span className="text-[#7a869a] ml-1" style={sans}>{f.message}</span>
+                        </li>
+                      ))}
+                      {g.count > g.findings.length && (
+                        <li className="text-[9px] text-[#5b6577]" style={sans}>and {g.count - g.findings.length} more</li>
+                      )}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          {report.coverage_line_pct !== null && (
+            <p className="text-[9px] text-[#7a869a] mt-2" style={sans}>
+              Line coverage {report.coverage_line_pct}% (the strict profile requires 80%).
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
