@@ -17,6 +17,7 @@ from routes.perf_benchmark import perf_benchmark_bp
 from routes.transform import transform_bp
 from routes.transform_loop import transform_loop_bp
 from routes.transform_verify import transform_verify_bp
+from routes.transform_fix import transform_fix_bp
 from services.log_config import setup_logging
 
 
@@ -41,6 +42,7 @@ def create_app(config=None):
     app.register_blueprint(transform_bp)
     app.register_blueprint(transform_loop_bp)
     app.register_blueprint(transform_verify_bp)
+    app.register_blueprint(transform_fix_bp)
     app.register_blueprint(perf_eval_bp)
     app.register_blueprint(cobol_run_bp)
     app.register_blueprint(perf_benchmark_bp)

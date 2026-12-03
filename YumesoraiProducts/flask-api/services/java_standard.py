@@ -80,6 +80,26 @@ _MOVED_PACKAGES = [
 ]
 
 
+# What models get wrong about the standard's library versions (checked against the
+# Spring Boot 4.1.3 / Jackson 3.1.8 jars). Used by the transform and fix prompts.
+BOOT4_NOTES = (
+    "JSON is Jackson 3: classes are in tools.jackson.* (annotations stay "
+    "com.fasterxml.jackson.annotation). ObjectMapper is immutable: there is no "
+    "setSerializationInclusion, registerModule or ObjectMapper.builder(). Configure with "
+    "tools.jackson.databind.json.JsonMapper.builder() (e.g. .changeDefaultPropertyInclusion(i -> "
+    "i.withValueInclusion(JsonInclude.Include.NON_NULL)), "
+    ".disable(tools.jackson.databind.cfg.DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS)) or use "
+    "the JsonMapper bean Spring Boot provides. java.time support is built in: never use "
+    "JavaTimeModule or jackson-datatype-jsr310. Spring Boot 4 test slices: "
+    "org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest and "
+    "org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest; mock beans with "
+    "org.springframework.test.context.bean.override.mockito.MockitoBean. "
+    "Tests run offline, with no database server and no network: test with mocks, "
+    "@WebMvcTest or @DataJpaTest (in-memory H2), never with a real database, "
+    "@SpringBootTest against the real datasource, or an external service."
+)
+
+
 def _update_moved_packages(body: str) -> tuple[str, int]:
     count = 0
     for old, new in _MOVED_PACKAGES:

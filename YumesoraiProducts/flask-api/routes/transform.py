@@ -15,7 +15,7 @@ from services.transform_cache import (
 )
 from services.cobol_source_kind import source_kind
 from services.github_files import _parse_github_url
-from services.java_standard import STANDARD_VERSION, apply_java_standard, naming
+from services.java_standard import BOOT4_NOTES, STANDARD_VERSION, apply_java_standard, naming
 from services.output_safety import sanitize_generated_source
 from services.transform_errors import answer_error
 from services.user_errors import user_error
@@ -136,8 +136,7 @@ SPRING_BOOT_SYSTEM_PROMPT = (
     "the database driver, JUnit 5, AssertJ and Mockito; Spring Batch, Spring JDBC and Flyway "
     "may also be used. Use no other library and no Lombok (use records and plain classes). "
     "Use jakarta.* imports only (never javax.persistence, javax.validation or javax.servlet). "
-    "JSON is Jackson 3 (tools.jackson.databind.*; annotations stay com.fasterxml.jackson.annotation): "
-    "java.time support is built in, so never register JavaTimeModule.\n\n"
+    + BOOT4_NOTES + "\n\n"
     "Return ONLY a JSON object with exactly these keys:\n"
     "{\n"
     '  "modern_source": "All files concatenated with // === FILE: <path> === separators",\n'

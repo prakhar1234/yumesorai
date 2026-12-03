@@ -38,8 +38,11 @@ PROJECT_DIR = "/home/user/project"
 RUNS_DIR = "/home/user/runs"
 _ENV = {"JAVA_HOME": "/opt/jdk", "MAVEN_OPTS": "-Xmx1g"}
 _MVN = "mvn -o -B -ntp"
+# A test that runs longer than 60 s fails (JUnit), and the whole test run is stopped after 10 minutes
+_TEST_LIMITS = "-Djunit.jupiter.execution.timeout.default=60s -Dsurefire.timeout=600"
 SBOM_GOAL = "org.cyclonedx:cyclonedx-maven-plugin:makeBom@sbom"
-SANDBOX_SECONDS = 1200
+# Longer than the worst case of one check: format 300 + build 900 + SBOM 180 + collect 60 s
+SANDBOX_SECONDS = 1800
 VERIFY_CACHE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "transform_cache", "verify")
 
 
@@ -135,8 +138,12 @@ _COMPILER_LINE = re.compile(r"^\[(ERROR|WARNING)\] (?:/?[A-Za-z]:)?[^\n]*?/(src/
                             re.MULTILINE)
 
 
+# Bump when the report's content changes, so saved reports are rebuilt
+REPORT_FORMAT = "3"
+
+
 def verify_cache_key(source: str) -> str:
-    payload = f"{STANDARD_VERSION}|{TEMPLATE_VERSION}|{source}"
+    payload = f"{STANDARD_VERSION}|{TEMPLATE_VERSION}|{REPORT_FORMAT}|{source}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -172,12 +179,15 @@ def _finding(file: str, line, rule: str, message: str) -> dict:
 
 def _unique(found: list[dict]) -> list[dict]:
     """Maven prints compiler messages twice (summary and detail)."""
-    seen, out = set(), []
+    seen: dict[tuple, dict] = {}
+    out = []
     for f in found:
         key = (f["file"], f["line"], f["rule"], f["message"])
         if key not in seen:
-            seen.add(key)
+            seen[key] = f
             out.append(f)
+        elif f.get("detail") and not seen[key].get("detail"):
+            seen[key]["detail"] = f["detail"]  # the repeated copy may carry the detail lines
     return out
 
 
@@ -245,6 +255,23 @@ def _pmd(data):
     return found, advisory
 
 
+def _failure_detail(trace: str, case) -> str:
+    """The parts of a test failure that explain it: the first lines of the trace, every
+    'Caused by' line, and exception lines the application logged during the test."""
+    lines = [ln for ln in trace.strip().splitlines() if not ln.lstrip().startswith("at ")]
+    keep = lines[:3]
+    # ArchUnit lists each violation with the class and file: "... in (OrderController.java:42)"
+    keep += [ln for ln in lines[3:] if re.search(r"\(\w+\.java:\d+\)", ln)][:15]
+    # The last 'Caused by' is the root cause; its text is often long, so keep it whole
+    keep += [ln for ln in lines[3:] if ln.lstrip().startswith("Caused by")]
+    for tag in ("system-out", "system-err"):
+        out = case.findtext(tag) or ""
+        logged = [ln for ln in out.splitlines() if re.search(r"(Exception|Error)[:\s]|Caused by", ln)]
+        if logged:
+            keep += [f"[{tag}]"] + logged[-6:]
+    return "\n".join(ln.rstrip()[:800] for ln in keep)[:4000]
+
+
 def _surefire(reports: dict[str, bytes]):
     tests = {"run": 0, "failed": []}
     arch = {"run": 0, "failed": []}
@@ -260,8 +287,10 @@ def _surefire(reports: dict[str, bytes]):
                 bad = case.find("error")
             if bad is not None:
                 cls = (case.get("classname") or "").rsplit(".", 1)[-1]
-                target["failed"].append(_finding(f"{cls}.java", None, case.get("name"),
-                                                 bad.get("message") or (bad.text or "")[:300]))
+                found = _finding(f"{cls}.java", None, case.get("name"),
+                                 bad.get("message") or (bad.text or "")[:300])
+                found["detail"] = _failure_detail(bad.text or "", case)
+                target["failed"].append(found)
     return tests, arch
 
 
@@ -281,7 +310,9 @@ def build_report(exit_code: int, log: str, outputs: dict[str, bytes], sbom_error
     sections = _sections(log)
     failed = _FAILED_GOAL.search(log) if exit_code != 0 else None
     stop = None
-    if failed:
+    if exit_code == 124:
+        stop = "timeout"  # the build did not finish in time (e.g. a test that never ends)
+    elif failed:
         plugin, goal = failed.group(1), failed.group(2)
         stop = "enforcer" if "enforcer" in plugin else "compile" if "compiler" in plugin else f"{plugin}:{goal}"
 
@@ -295,14 +326,24 @@ def build_report(exit_code: int, log: str, outputs: dict[str, bytes], sbom_error
         rule, message = (tagged.group(1), tagged.group(2)) if tagged else (default_rule, m.group(4))
         return _finding(m.group(2), m.group(3), rule, message)
 
-    errors = [compiler_finding(m, "compile") for m in _COMPILER_LINE.finditer(compile_log) if m.group(1) == "ERROR"]
+    errors = []
+    for m in _COMPILER_LINE.finditer(compile_log):
+        if m.group(1) != "ERROR":
+            continue
+        found = compiler_finding(m, "compile")
+        following = compile_log[m.end():m.end() + 600].splitlines()[1:4]
+        context = [ln.strip() for ln in following if ln.strip().startswith(("symbol", "location", "required", "found", "reason"))]
+        if context:
+            found["detail"] = "\n".join(context)
+        errors.append(found)
     warnings = [compiler_finding(m, "javac") for m in _COMPILER_LINE.finditer(compile_log) if m.group(1) == "WARNING"]
     errors, warnings = _unique(errors), _unique(warnings)
     if stop == "compile" and not errors:
         errors = [_finding("", None, "compile", line.removeprefix("[ERROR] "))
                   for line in log.splitlines() if line.startswith("[ERROR]") and line.strip() != "[ERROR]"][:10]
 
-    tests, arch = _surefire({p: d for p, d in outputs.items() if "surefire-reports/TEST-" in p})
+    test_reports = {p: d for p, d in outputs.items() if "surefire-reports/TEST-" in p}
+    tests, arch = _surefire(test_reports)
     pmd_found, pmd_advisory = _pmd(outputs.get("target/pmd.xml"))
     sbom = outputs.get("target/classes/META-INF/sbom/application.cdx.json")
     try:
@@ -315,8 +356,9 @@ def build_report(exit_code: int, log: str, outputs: dict[str, bytes], sbom_error
                      for line in log.splitlines() if "Rule " in line and "failed" in line] if stop == "enforcer" else [],
         "compile": errors,
         "error_prone": warnings,
-        "tests": tests["failed"],
-        "architecture": arch["failed"],
+        # No test report at all means the tests did not run (every project has ArchitectureTest)
+        "tests": tests["failed"] if test_reports else None,
+        "architecture": arch["failed"] if test_reports else None,
         "checkstyle": _checkstyle(outputs.get("target/checkstyle-result.xml")),
         "spotbugs": _spotbugs(outputs.get("target/spotbugsXml.xml")),
         "pmd": pmd_found,
@@ -353,7 +395,8 @@ def build_report(exit_code: int, log: str, outputs: dict[str, bytes], sbom_error
         overall = "passed" if all(g["status"] == "passed" for g in gates) else "failed"
     return {"status": overall, "gates": gates,
             "coverage_line_pct": _coverage(outputs.get("target/site/jacoco/jacoco.xml")),
-            "build_error": None if stop is None or stop in order else stop}
+            "build_error": None if stop is None or stop in order else
+            ("The build did not finish in time" if stop == "timeout" else stop)}
 
 
 def _collect(session: SandboxSession) -> dict[str, bytes]:
@@ -394,7 +437,8 @@ def verify_java_project(source: str) -> Generator[dict, None, None]:
         yield {"type": "status", "step": "building", "message": "Building and running every check..."}
         build_start = time.perf_counter()
         code, out, err = session.run(
-            f"{_MVN} -Dyumesorai.gates.failOnFindings=false -Dmaven.test.failure.ignore=true{skip_format} verify",
+            f"{_MVN} -Dyumesorai.gates.failOnFindings=false -Dmaven.test.failure.ignore=true{skip_format} "
+            f"{_TEST_LIMITS} verify",
             timeout=900, cwd=PROJECT_DIR)
         build_s = time.perf_counter() - build_start
 

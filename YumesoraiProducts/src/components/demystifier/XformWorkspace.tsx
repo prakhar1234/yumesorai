@@ -160,6 +160,38 @@ interface ProgramTransformResult {
   error?: string;
   /** Standards check of the delivered project (Java), run in the sandbox */
   verify?: VerifyState;
+  /** AI fix loop for the failing checks (Java) */
+  fix?: FixState;
+}
+
+interface FixChange {
+  path: string;
+  reason: string;
+  review: boolean;
+  changes_test_expectation: boolean;
+  cobol_evidence: string;
+  round: number;
+}
+
+interface FixResult {
+  status: 'passed' | 'failed' | 'error';
+  stop: string;
+  rounds: { round: number; applied: number; rejected: number; summary?: string }[];
+  ai_calls: number;
+  usage: { input: number; output: number; cost: number | null };
+  best_round: number;
+  source: string | null;
+  report: VerifyReport;
+  changes: FixChange[];
+  seconds: number;
+  cached?: boolean;
+}
+
+interface FixState {
+  running: boolean;
+  step: string;
+  result: FixResult | null;
+  error: string | null;
 }
 
 interface VerifyFinding {
@@ -893,6 +925,97 @@ export function XformWorkspace({
     };
   }, []);
 
+  /* ---------- Fix with AI: fix the failing checks (Java), each round re-checked in the sandbox ---------- */
+
+  const fixAbortRef = useRef<AbortController | null>(null);
+
+  const handleFix = useCallback(async () => {
+    const result = results[activeTab];
+    const program = programs.find(p => p.path === activeTab);
+    if (!result || !program) return;
+    const tabPath = activeTab;
+    const source = result.editedModernSource || result.modernSource;
+    const setFix = (v: Partial<FixState>) =>
+      setResults(prev => {
+        const current = prev[tabPath];
+        if (!current) return prev;
+        const base: FixState = current.fix || { running: false, step: '', result: null, error: null };
+        return { ...prev, [tabPath]: { ...current, fix: { ...base, ...v } } };
+      });
+
+    if (fixAbortRef.current) fixAbortRef.current.abort();
+    const controller = new AbortController();
+    fixAbortRef.current = controller;
+    setFix({ running: true, step: 'Starting...', result: null, error: null });
+
+    const applyResult = (fixResult: FixResult) =>
+      setResults(prev => {
+        const current = prev[tabPath];
+        if (!current) return prev;
+        const updated: ProgramTransformResult = { ...current, fix: { ...(current.fix as FixState), result: fixResult } };
+        if (fixResult.source) {
+          // The best version replaces the code (shown as Edited; Revert undoes it) and its report is shown
+          updated.editedModernSource = fixResult.source;
+          updated.editIndicator = 'Edited';
+          updated.verify = { running: false, step: '', error: null, report: fixResult.report, source: fixResult.source };
+        }
+        return { ...prev, [tabPath]: updated };
+      });
+
+    try {
+      const resp = await fetch('/api/demystifier/transform/fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modern_source: source,
+          cobol_source: program.content,
+          ...(testingMode && { testing_mode: true }),
+        }),
+        signal: controller.signal,
+      });
+      if (!resp.ok || !resp.body) {
+        const err = await resp.json().catch(() => ({ error: 'Fixing with AI failed. Please try again.' }));
+        setFix({ error: err.error || 'Fixing with AI failed. Please try again.' });
+        return;
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const handle = (line: string) => {
+        if (!line.trim()) return;
+        try {
+          const event = JSON.parse(line);
+          if (event.type === 'status') setFix({ step: event.message || '' });
+          else if (event.type === 'round') setFix({ step: `Round ${event.round}: ${event.applied} change(s) applied` });
+          else if (event.type === 'result') applyResult(event.result as FixResult);
+          else if (event.type === 'error') setFix({ error: event.error || event.message || 'Fixing with AI failed.' });
+        } catch {
+          // skip malformed lines
+        }
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        lines.forEach(handle);
+      }
+      handle(buffer);
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') return;
+      setFix({ error: 'Fixing with AI failed. Please try again.' });
+    } finally {
+      if (!controller.signal.aborted) setFix({ running: false });
+    }
+  }, [activeTab, results, programs, testingMode]);
+
+  useEffect(() => {
+    return () => {
+      if (fixAbortRef.current) fixAbortRef.current.abort();
+    };
+  }, []);
+
   /* ---------- Parity: compare expected vs actual output ---------- */
 
   const handleRunParity = useCallback(() => {
@@ -1079,6 +1202,7 @@ export function XformWorkspace({
             onRunLoop={handleRunLoop}
             onVerify={handleVerify}
             onApplyFormatting={handleApplyFormatting}
+            onFix={handleFix}
           />
         </div>
       )}
@@ -1311,6 +1435,7 @@ function TransformStage({
   onRunLoop,
   onVerify,
   onApplyFormatting,
+  onFix,
 }: {
   programs: ProgramEntry[];
   skippedCount: number;
@@ -1332,6 +1457,7 @@ function TransformStage({
   onRunLoop: () => void;
   onVerify: () => void;
   onApplyFormatting: () => void;
+  onFix: () => void;
 }) {
   const activeResult = results[activeTab] || null;
   const activeProgram = programs.find(p => p.path === activeTab);
@@ -1824,9 +1950,11 @@ function TransformStage({
           {activeResult.fileTree.includes('yumesorai-java-parent/pom.xml') && (
             <StandardsPanel
               verify={activeResult.verify}
+              fix={activeResult.fix}
               currentSource={activeResult.editedModernSource || activeResult.modernSource}
               onVerify={onVerify}
               onApplyFormatting={onApplyFormatting}
+              onFix={onFix}
             />
           )}
         </div>
@@ -1843,16 +1971,65 @@ const GATE_STYLE: Record<VerifyGate['status'], { icon: string; color: string }> 
   not_run: { icon: '–', color: '#5b6577' },
 };
 
+const FIX_STOP: Record<string, string> = {
+  passed: 'all checks pass',
+  max_rounds: 'stopped after 3 rounds',
+  no_progress: 'stopped: a round did not improve the checks',
+  no_valid_edits: 'stopped: the AI proposed no change that could be applied',
+  unusable_answer: "stopped: the AI's answer could not be used",
+  answer_too_long: "stopped: the AI's answer was too long",
+  nothing_to_fix: 'nothing the AI can fix in the code',
+  build_error: 'stopped: the build could not finish (for example, it ran out of time)',
+  check_failed: 'stopped: a sandbox check could not finish; kept the best version',
+};
+
+function FixSummary({ fix }: { fix: FixState }) {
+  const r = fix.result;
+  if (!r) return null;
+  const cost = r.usage.cost !== null && r.usage.cost !== undefined ? ` · $${r.usage.cost.toFixed(2)}` : '';
+  return (
+    <div className="mt-2 p-2 rounded-md bg-[#111823] border border-[#232c3c]">
+      <p className="text-[10px] text-[#9fb0c6]" style={sans}>
+        <span className="font-semibold" style={{ color: r.status === 'passed' ? '#4ade80' : '#fbbf24' }}>AI fix:</span>{' '}
+        {FIX_STOP[r.stop] || r.stop}
+        {r.source ? '' : ' (code unchanged)'}
+      </p>
+      <p className="text-[9px] text-[#7a869a] mt-0.5" style={mono}>
+        {r.cached ? 'saved result' : `${r.ai_calls} AI call${r.ai_calls !== 1 ? 's' : ''}${cost} · ${Math.round(r.seconds)} s`}
+        {r.best_round > 0 ? ` · kept round ${r.best_round}` : ''}
+      </p>
+      {r.changes.length > 0 && (
+        <ul className="mt-1 space-y-1">
+          {r.changes.map((c, i) => (
+            <li key={i} className="text-[9px] leading-snug" style={mono}>
+              <span className="text-[#60a5fa]">{c.path.split('/').pop()}</span>
+              {c.review && <span className="ml-1 px-1 rounded bg-[#fbbf24]/15 text-[#fbbf24]">review</span>}
+              <span className="text-[#7a869a] ml-1" style={sans}>{c.reason}</span>
+              {c.changes_test_expectation && c.cobol_evidence && (
+                <span className="block ml-2 text-[#5b6577]" style={sans}>COBOL: {c.cobol_evidence}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function StandardsPanel({
   verify,
+  fix,
   currentSource,
   onVerify,
   onApplyFormatting,
+  onFix,
 }: {
   verify: VerifyState | undefined;
+  fix: FixState | undefined;
   currentSource: string;
   onVerify: () => void;
   onApplyFormatting: () => void;
+  onFix: () => void;
 }) {
   const [openGate, setOpenGate] = useState<string | null>(null);
   const report = verify?.report || null;
@@ -1865,7 +2042,7 @@ function StandardsPanel({
         <span className="text-[10px] text-[#5b6577] uppercase tracking-wider font-semibold" style={mono}>
           Standards Check
         </span>
-        {!verify?.running && (
+        {!verify?.running && !fix?.running && (
           <button
             onClick={onVerify}
             className="px-3 py-1 text-[10px] font-semibold rounded-md bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3bb09e] transition-colors"
@@ -1883,6 +2060,17 @@ function StandardsPanel({
           and the SBOM. Takes about a minute.
         </p>
       )}
+
+      {fix?.running && (
+        <div className="flex items-center gap-2 p-2 mb-2 bg-[#111823] border border-[#232c3c] rounded-md">
+          <div className="w-3.5 h-3.5 border-2 border-[#60a5fa] border-t-transparent rounded-full animate-spin shrink-0" />
+          <span className="text-[10px] text-[#9fb0c6]" style={mono}>{fix.step || 'Working...'}</span>
+        </div>
+      )}
+      {fix?.error && !fix.running && (
+        <p className="text-[10px] text-[#f87171] mb-2" style={sans}>{fix.error}</p>
+      )}
+      {fix?.result && !fix.running && <FixSummary fix={fix} />}
 
       {verify?.running && (
         <div className="flex items-center gap-2 p-2 bg-[#111823] border border-[#232c3c] rounded-md">
@@ -1916,6 +2104,16 @@ function StandardsPanel({
             <p className="text-[9px] text-[#fbbf24] mb-2" style={sans}>
               The code has changed since this check. Check again to verify the current code.
             </p>
+          )}
+
+          {report.status !== 'passed' && !stale && !fix?.running && (
+            <button
+              onClick={onFix}
+              className="w-full mb-2 px-3 py-1 text-[10px] font-semibold rounded-md border border-[#60a5fa]/40 text-[#60a5fa] hover:bg-[#60a5fa]/10 transition-colors"
+              style={mono}
+            >
+              Fix with AI (up to 3 rounds)
+            </button>
           )}
 
           {report.formatted_source && !stale && (
