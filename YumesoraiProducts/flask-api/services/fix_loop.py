@@ -394,10 +394,14 @@ def run_fix_loop(source: str, cobol: str, *, client, model: str,
         order = [p for p, _ in split_files(current["source"])] + [p for p in new_files if p not in files]
         candidate = join_files([(p, new_files[p]) for p in order])
         yield {"type": "status", "step": "checking", "round": n, "message": f"Round {n}: re-checking in the sandbox..."}
-        try:
-            new_report = yield from _check(candidate)
-        except Exception as exc:  # noqa: BLE001 - the sandbox failed: keep the best version so far
-            logger.warning("Fix loop re-check failed in round %d: %s", n, exc)
+        new_report = None
+        for attempt in (1, 2):  # one retry: sandbox errors are usually transient
+            try:
+                new_report = yield from _check(candidate)
+                break
+            except Exception as exc:  # noqa: BLE001 - reported below; the best version is kept
+                logger.warning("Fix loop re-check failed in round %d (attempt %d): %s", n, attempt, exc)
+        if new_report is None:
             rounds[-1]["build_error"] = "The sandbox check could not finish"
             stop = "check_failed"
             break
