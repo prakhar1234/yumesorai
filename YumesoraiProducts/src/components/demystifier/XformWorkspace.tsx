@@ -1981,6 +1981,7 @@ const FIX_STOP: Record<string, string> = {
   nothing_to_fix: 'nothing the AI can fix in the code',
   build_error: 'stopped: the build could not finish (for example, it ran out of time)',
   check_failed: 'stopped: a sandbox check could not finish; kept the best version',
+  ai_error: 'stopped: the AI service could not be reached; kept the best version',
 };
 
 function FixSummary({ fix }: { fix: FixState }) {

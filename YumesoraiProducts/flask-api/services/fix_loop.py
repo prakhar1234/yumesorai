@@ -380,8 +380,18 @@ def run_fix_loop(source: str, cobol: str, *, client, model: str,
         context = _context_paths(flagged, files)
         yield {"type": "status", "step": "asking", "round": n,
                "message": f"Round {n}: asking the AI to fix {len(flagged)} file(s)..."}
-        data, usage, stop_reason = ask_for_fixes(client, model, _user_content(
-            cobol, base_package, current["report"], files, flagged, context, feedback))
+        content = _user_content(cobol, base_package, current["report"], files, flagged, context, feedback)
+        answer = None
+        for attempt in (1, 2):  # one retry: a dropped connection mid-answer is usually transient
+            try:
+                answer = ask_for_fixes(client, model, content)
+                break
+            except Exception as exc:  # noqa: BLE001 - reported below; the best version is kept
+                logger.warning("Fix loop AI call failed in round %d (attempt %d): %s", n, attempt, exc)
+        if answer is None:
+            stop = "ai_error"
+            break
+        data, usage, stop_reason = answer
         for k in ("input", "output", "cache_read", "cache_write"):
             usage_total[k] += usage[k]
         # The cost stays unknown once a model without a listed price is used
