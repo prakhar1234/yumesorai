@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 TEMPLATE = os.getenv("E2B_TEMPLATE", "yumesorai-verify")
 # Bump when the template's tools change: part of the verification cache key
-TEMPLATE_VERSION = "1"
+TEMPLATE_VERSION = "2"
 PROJECT_DIR = "/home/user/project"
 RUNS_DIR = "/home/user/runs"
 _ENV = {"JAVA_HOME": "/opt/jdk", "MAVEN_OPTS": "-Xmx1g"}

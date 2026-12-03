@@ -41,6 +41,10 @@ MAVEN_URL = "https://archive.apache.org/dist/maven/maven-3/3.9.16/binaries/apach
 MAVEN_SHA512 = ("831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0caf"
                 "b8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6")
 
+# ProLeap COBOL parser (MIT), pinned to the commit the bake-off measured
+PROLEAP_COMMIT = "d1bfe75bdd6d480f70c74c6345bcc02610ac30d3"
+PROLEAP_URL = f"https://github.com/uwol/proleap-cobol-parser/archive/{PROLEAP_COMMIT}.tar.gz"
+
 OFFLINE_SETTINGS = """<settings>
   <!-- Sandboxes have no internet. The id stays "central" so downloaded libraries still count. -->
   <mirrors>
@@ -96,6 +100,9 @@ def make_context(context: str) -> None:
         _write(context, f"seed/app/{path}", body)
     _write(context, "seed/deps/pom.xml", _deps_pom())
     _write(context, "settings-offline.xml", OFFLINE_SETTINGS)
+    # The parser exporter's sources (built inside the template)
+    src = os.path.join(here, "..", "cobol_parser")
+    shutil.copytree(src, os.path.join(context, "cobol_parser"), ignore=shutil.ignore_patterns("target"))
 
 
 def template(context: str):
@@ -124,8 +131,21 @@ def template(context: str):
             "cd /home/user/seed/deps && mvn -B -ntp dependency:go-offline",
             "rm -rf /home/user/seed/app/target",
         ], user="user")
+        # COBOL parser: ProLeap from a pinned commit (not on Maven Central) + the Yumesorai exporter
+        .copy("cobol_parser", "/home/user/cobol_parser", user="user")
+        .run_cmd([
+            f"curl -fsSL -o /tmp/proleap.tgz '{PROLEAP_URL}'",
+            "mkdir -p /tmp/proleap && tar -xzf /tmp/proleap.tgz -C /tmp/proleap --strip-components=1",
+            "cd /tmp/proleap && mvn -B -ntp -q -DskipTests install",
+            # Built in /tmp: the copied folder is not writable by the build user
+            "cp -r /home/user/cobol_parser /tmp/cobol_parser && cd /tmp/cobol_parser && mvn -B -ntp -q package",
+            "rm -rf /tmp/proleap /tmp/proleap.tgz",
+        ], user="user")
+        .run_cmd(["mkdir -p /opt/yumesorai && cp /tmp/cobol_parser/target/cobol-export.jar /opt/yumesorai/ "
+                  "&& chmod 644 /opt/yumesorai/cobol-export.jar && rm -rf /tmp/cobol_parser"], user="root")
         .copy("settings-offline.xml", "/home/user/.m2/settings.xml", user="user")
-        .run_cmd(["java -version", "mvn -version", "cobc --version | head -1", "python3 --version"], user="user")
+        .run_cmd(["java -version", "mvn -version", "cobc --version | head -1", "python3 --version",
+                  "ls -la /opt/yumesorai/cobol-export.jar"], user="user")
     )
 
 
