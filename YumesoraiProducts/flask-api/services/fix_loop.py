@@ -25,7 +25,13 @@ import time
 from typing import Generator
 
 from services.java_standard import BOOT4_NOTES, _root_package, join_files, split_files
-from services.sandbox import get_cached_report, save_report, verify_cache_key, verify_java_project
+from services.sandbox import (
+    TESTS_DID_NOT_FINISH,
+    get_cached_report,
+    save_report,
+    verify_cache_key,
+    verify_java_project,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +154,13 @@ def _flagged_paths(report: dict, files: dict[str, str]) -> list[str]:
         if g["status"] != "failed":
             continue
         for f in g["findings"]:
+            if f.get("rule") == TESTS_DID_NOT_FINISH:
+                # No file is named: point at the tests that start the whole application,
+                # or at every test class when none does
+                tests = [p for p in java if p.startswith("src/test/")]
+                for p in [p for p in tests if "@SpringBootTest" in files[p]] or tests:
+                    add(p.rsplit("/", 1)[-1], p)
+                continue
             add((f.get("file") or "").split("/")[-1], f.get("file") or "")
             for name in re.findall(r"\((\w+\.java):\d+\)", (f.get("message") or "") + (f.get("detail") or "")):
                 add(name)

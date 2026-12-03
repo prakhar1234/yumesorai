@@ -39,7 +39,8 @@ RUNS_DIR = "/home/user/runs"
 _ENV = {"JAVA_HOME": "/opt/jdk", "MAVEN_OPTS": "-Xmx1g"}
 _MVN = "mvn -o -B -ntp"
 # A test that runs longer than 60 s fails (JUnit), and the whole test run is stopped after 10 minutes
-_TEST_LIMITS = "-Djunit.jupiter.execution.timeout.default=60s -Dsurefire.timeout=600"
+_TEST_LIMITS = "-Djunit.jupiter.execution.timeout.default=60s -Dsurefire.timeout=300"
+TESTS_DID_NOT_FINISH = "TestsDidNotFinish"
 SBOM_GOAL = "org.cyclonedx:cyclonedx-maven-plugin:makeBom@sbom"
 # Longer than the worst case of one check: format 300 + build 900 + SBOM 180 + collect 60 s
 SANDBOX_SECONDS = 1800
@@ -139,7 +140,7 @@ _COMPILER_LINE = re.compile(r"^\[(ERROR|WARNING)\] (?:/?[A-Za-z]:)?[^\n]*?/(src/
 
 
 # Bump when the report's content changes, so saved reports are rebuilt
-REPORT_FORMAT = "3"
+REPORT_FORMAT = "4"
 
 
 def verify_cache_key(source: str) -> str:
@@ -357,7 +358,13 @@ def build_report(exit_code: int, log: str, outputs: dict[str, bytes], sbom_error
         "compile": errors,
         "error_prone": warnings,
         # No test report at all means the tests did not run (every project has ArchitectureTest)
-        "tests": tests["failed"] if test_reports else None,
+        "tests": tests["failed"] if test_reports else (
+            # The test run was stopped at its time limit: say so, so it can be fixed
+            [_finding("", None, TESTS_DID_NOT_FINISH,
+                      "The tests did not finish within 5 minutes, so no test results exist. A test "
+                      "probably waits for a database or network service, which the sandbox does not "
+                      "have (for example @SpringBootTest against the real datasource).")]
+            if re.search(r"There was a timeout (or other error )?in the fork", log) else None),
         "architecture": arch["failed"] if test_reports else None,
         "checkstyle": _checkstyle(outputs.get("target/checkstyle-result.xml")),
         "spotbugs": _spotbugs(outputs.get("target/spotbugsXml.xml")),
