@@ -36,7 +36,7 @@ from services.sandbox import (
 logger = logging.getLogger(__name__)
 
 MAX_ROUNDS = 3
-FIX_VERSION = "1"  # part of the saved-result key: bump when the prompt or the rules change
+FIX_VERSION = "2"  # part of the saved-result key: bump when the prompt or the rules change
 FIX_CACHE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "transform_cache", "fix")
 MAX_OUTPUT_TOKENS = 16000
 _CONTEXT_BUDGET_CHARS = 40_000  # read-only classes sent along with the files to fix
@@ -91,7 +91,9 @@ SYSTEM_PROMPT = (
     "exactly as the COBOL program defines it.\n"
     "2. Never silence a check: no @SuppressWarnings, @SuppressFBWarnings, NOPMD, CHECKSTYLE:OFF, "
     "@Disabled or @Ignore. Never delete or weaken a test. Never edit pom.xml, yumesorai-java-parent/, "
-    ".mvn/ or ArchitectureTest.java. Such edits are rejected.\n"
+    ".mvn/ or ArchitectureTest.java. Such edits are rejected. Never add code only to make a finding "
+    "disappear (for example a log line or a dummy read that uses an unused variable): remove the "
+    "unused code, or use the value where the COBOL logic needs it.\n"
     "3. A failing test means the code or the test is wrong: decide from the COBOL program. Change "
     "code when it disagrees with the COBOL. Change a test's expected value only when the test "
     "disagrees with the COBOL; then set changes_test_expectation to true and quote the COBOL lines "
