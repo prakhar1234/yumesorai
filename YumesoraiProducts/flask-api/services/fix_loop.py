@@ -409,14 +409,21 @@ def run_fix_loop(source: str, cobol: str, *, client, model: str,
                                        if g["status"] == "failed"}
         if new_report.get("build_error"):
             rounds[-1]["build_error"] = new_report["build_error"]
-        # Stop when a round made things worse, or left exactly the same findings. The same
-        # number of *different* findings (e.g. the next layer of errors) may go on, within
-        # the round limit; the best version is kept either way.
-        if new_score > current["score"] or (new_score == current["score"]
-                                             and _signature(new_report) == _signature(current["report"])):
+        # The same findings again: nothing more to gain
+        if new_score == current["score"] and _signature(new_report) == _signature(current["report"]):
             stop = "no_progress"
-            current = {"score": new_score, "source": candidate, "report": new_report, "round": n}
             break
+        # Worse (e.g. 13 good edits and one compile error): undo the round, tell the AI what its
+        # edits broke, and try again from the best version within the round limit
+        if new_score > current["score"]:
+            broke = _findings_text({"gates": [g for g in new_report.get("gates", []) if g["status"] == "failed"]})
+            feedback = (feedback + "\n" if feedback else "") + (
+                "Your previous edits were undone because they caused these problems; fix the findings "
+                "again without causing them:\n" + broke[:3000])
+            rounds[-1]["undone"] = True
+            changes = [c for c in changes if c["round"] != n]
+            continue
+        # Better, or the same number of *different* findings (e.g. the next layer of errors)
         current = {"score": new_score, "source": candidate, "report": new_report, "round": n}
         if new_score < best["score"]:
             best = dict(current)
