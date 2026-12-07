@@ -218,15 +218,16 @@ def build_cases(rng: random.Random, n: int) -> tuple[Cases, list[str]]:
     return cases, corpus
 
 
-def programs(cases: Cases) -> dict[str, tuple[str, str]]:
+def programs(cases: Cases, compile_flags: dict[str, str] | None = None,
+             head: str = HEAD) -> dict[str, tuple[str, str]]:
     """name -> (group, source); at most CHUNK cases per program."""
     out = {}
-    for group in COMPILE:
+    for group in compile_flags or COMPILE:
         items = [c for c in cases.items if c["group"] == group]
         for k in range(0, len(items), CHUNK):
             part = items[k:k + CHUNK]
             name = f"{group}{k // CHUNK:02d}"
-            src = (HEAD.format(name=name.upper()) + "\n".join(d for c in part for d in c["decl"])
+            src = (head.format(name=name.upper()) + "\n".join(d for c in part for d in c["decl"])
                    + "\nPROCEDURE DIVISION.\n" + "\n".join(p for c in part for p in c["proc"]) + "\nSTOP RUN.\n")
             out[name] = (group, src)
     return out
@@ -242,7 +243,7 @@ def _tar(files: dict[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def _project_files() -> dict[str, bytes]:
+def _project_files(check: str) -> dict[str, bytes]:
     files = {}
     for base, prefix in ((os.path.join(ROOT, "java_standard", "parent"), "java_standard/parent"),
                          (os.path.join(ROOT, "cobol_runtime"), "cobol_runtime")):
@@ -252,18 +253,20 @@ def _project_files() -> dict[str, bytes]:
                 full = os.path.join(d, nm)
                 rel = os.path.relpath(full, base).replace(os.sep, "/")
                 files[f"{prefix}/{rel}"] = open(full, "rb").read()
-    files["Check.java"] = open(os.path.join(HERE, "runtime_check", "Check.java"), "rb").read()
+    files["Check.java"] = open(check, "rb").read()
     return files
 
 
-def run_sandbox(cases: Cases, progs: dict[str, tuple[str, str]]) -> dict:
+def run_sandbox(cases: Cases, progs: dict[str, tuple[str, str]], compile_flags: dict[str, str] | None = None,
+                check: str = os.path.join(HERE, "runtime_check", "Check.java")) -> dict:
     from services.sandbox import SandboxSession
 
-    files = _project_files()
+    compile_flags = compile_flags or COMPILE
+    files = _project_files(check)
     files["cases.tsv"] = "\n".join("\t".join(c["tsv"]) for c in cases.items).encode("utf-8")
     for name, (_, src) in progs.items():
         files[f"programs/{name}.cbl"] = src.encode("utf-8")
-    compile_lines = " ; ".join(f"({COMPILE[g]} -o {n} {n}.cbl 2> {n}.err && ./{n} > {n}.out 2>> {n}.err)"
+    compile_lines = " ; ".join(f"({compile_flags[g]} -o {n} {n}.cbl 2> {n}.err && ./{n} > {n}.out 2>> {n}.err)"
                                for n, (g, _) in progs.items())
     script = ("set +e; cd /home/user/rt/cobol_runtime && "
               "mvn -o -B -ntp verify > ../build.log 2>&1; echo $? > ../build.rc; "
