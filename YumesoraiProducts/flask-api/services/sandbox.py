@@ -256,21 +256,48 @@ def _pmd(data):
     return found, advisory
 
 
+_DETAIL_LIMIT = 4000
+
+
 def _failure_detail(trace: str, case) -> str:
-    """The parts of a test failure that explain it: the first lines of the trace, every
-    'Caused by' line, and exception lines the application logged during the test."""
+    """The parts of a test failure that explain it: the first lines of the trace, the root
+    cause, exception lines the application logged during the test, and as many located lines
+    and intermediate 'Caused by' lines as still fit.
+
+    Spring wraps one error in many layers, each a long 'Caused by' line; the last one is the
+    root cause. It is always kept (the AI fix and the reader need it), and the outer layers
+    are the first to go when the detail is too long."""
+    def clip(ln: str, n: int = 800) -> str:
+        return ln.rstrip()[:n]
+
     lines = [ln for ln in trace.strip().splitlines() if not ln.lstrip().startswith("at ")]
-    keep = lines[:3]
+    head = [clip(ln) for ln in lines[:3]]
     # ArchUnit lists each violation with the class and file: "... in (OrderController.java:42)"
-    keep += [ln for ln in lines[3:] if re.search(r"\(\w+\.java:\d+\)", ln)][:15]
-    # The last 'Caused by' is the root cause; its text is often long, so keep it whole
-    keep += [ln for ln in lines[3:] if ln.lstrip().startswith("Caused by")]
+    located = [clip(ln) for ln in lines[3:] if re.search(r"\(\w+\.java:\d+\)", ln)][:15]
+    causes = [ln for ln in lines[3:] if ln.lstrip().startswith("Caused by")]
+    root = [clip(causes[-1], 1600)] if causes else []
+    inner = [clip(ln) for ln in causes[:-1]]
+    logged: list[str] = []
     for tag in ("system-out", "system-err"):
         out = case.findtext(tag) or ""
-        logged = [ln for ln in out.splitlines() if re.search(r"(Exception|Error)[:\s]|Caused by", ln)]
-        if logged:
-            keep += [f"[{tag}]"] + logged[-6:]
-    return "\n".join(ln.rstrip()[:800] for ln in keep)[:4000]
+        found = [clip(ln) for ln in out.splitlines() if re.search(r"(Exception|Error)[:\s]|Caused by", ln)]
+        if found:
+            logged += [f"[{tag}]"] + found[-6:]
+
+    room = _DETAIL_LIMIT - len("\n".join(head + root + logged))
+    kept_located: list[str] = []
+    for ln in located:
+        if len(ln) + 1 > room:
+            break
+        kept_located.append(ln)
+        room -= len(ln) + 1
+    kept_inner: list[str] = []
+    for ln in reversed(inner):  # the layers nearest the root explain the most
+        if len(ln) + 1 > room:
+            break
+        kept_inner.insert(0, ln)
+        room -= len(ln) + 1
+    return "\n".join(head + kept_located + kept_inner + root + logged)[:_DETAIL_LIMIT]
 
 
 def _surefire(reports: dict[str, bytes]):

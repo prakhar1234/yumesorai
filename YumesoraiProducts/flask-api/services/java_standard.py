@@ -79,6 +79,28 @@ _MOVED_PACKAGES = [
     ("com.fasterxml.jackson.databind.", "tools.jackson.databind."),
 ]
 
+# Jackson 3 moved the date-time and enum on/off features out of SerializationFeature and
+# DeserializationFeature, and Spring Boot 4 configures them under spring.jackson.datatype.*
+# (checked against jackson-databind 3.1.8 and spring-boot-jackson 4.1.3's configuration
+# metadata). A Boot 3 key such as spring.jackson.serialization.write-dates-as-timestamps no
+# longer binds and stops the application, and every web test, from starting.
+_DATE_TIME_FEATURES = {
+    "ADJUST_DATES_TO_CONTEXT_TIME_ZONE", "ALWAYS_ALLOW_STRINGIFIED_DATE_TIMESTAMPS",
+    "NORMALIZE_DESERIALIZED_ZONE_ID", "ONE_BASED_MONTHS", "READ_DATE_TIMESTAMPS_AS_NANOSECONDS",
+    "TRUNCATE_TO_MSECS_ON_READ", "TRUNCATE_TO_MSECS_ON_WRITE", "USE_TIME_ZONE_FOR_LENIENT_DATE_PARSING",
+    "WRITE_DATES_AS_TIMESTAMPS", "WRITE_DATE_KEYS_AS_TIMESTAMPS", "WRITE_DATE_TIMESTAMPS_AS_NANOSECONDS",
+    "WRITE_DATES_WITH_CONTEXT_TIME_ZONE", "WRITE_DATES_WITH_ZONE_ID", "WRITE_DURATIONS_AS_TIMESTAMPS",
+    "WRITE_UTC_AS_OFFSET",
+}
+_ENUM_FEATURES = {
+    "READ_ENUM_KEYS_USING_INDEX", "FAIL_ON_NUMBERS_FOR_ENUMS", "READ_ENUMS_USING_TO_STRING",
+    "READ_UNKNOWN_ENUM_VALUES_AS_NULL", "READ_UNKNOWN_ENUM_VALUES_USING_DEFAULT_VALUE",
+    "WRITE_ENUMS_TO_LOWERCASE", "WRITE_ENUMS_USING_TO_STRING", "WRITE_ENUMS_USING_INDEX",
+    "WRITE_ENUM_KEYS_USING_INDEX",
+}
+# A flat key in application*.properties or application*.yml: "spring.jackson.serialization.x=..."
+_JACKSON_FEATURE_KEY = re.compile(r"(?m)^([ \t]*)spring\.jackson\.(?:de)?serialization\.([A-Za-z0-9_-]+)(?=[ \t]*[=:])")
+
 
 # What models get wrong about the standard's library versions (checked against the
 # Spring Boot 4.1.3 / Jackson 3.1.8 jars). Used by the transform and fix prompts.
@@ -90,7 +112,10 @@ BOOT4_NOTES = (
     "i.withValueInclusion(JsonInclude.Include.NON_NULL)), "
     ".disable(tools.jackson.databind.cfg.DateTimeFeature.WRITE_DATES_AS_TIMESTAMPS)) or use "
     "the JsonMapper bean Spring Boot provides. java.time support is built in: never use "
-    "JavaTimeModule or jackson-datatype-jsr310. Spring Boot 4 test slices: "
+    "JavaTimeModule or jackson-datatype-jsr310. Dates are written as ISO-8601 text by default; "
+    "date and enum features are not under spring.jackson.serialization / deserialization any "
+    "more: use spring.jackson.datatype.datetime.* or spring.jackson.datatype.enum.* "
+    "(e.g. spring.jackson.datatype.datetime.write-dates-as-timestamps). Spring Boot 4 test slices: "
     "org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest and "
     "org.springframework.boot.data.jpa.test.autoconfigure.DataJpaTest; mock beans with "
     "org.springframework.test.context.bean.override.mockito.MockitoBean. "
@@ -107,6 +132,26 @@ def _update_moved_packages(body: str) -> tuple[str, int]:
         body, n = pattern.subn(new, body)
         count += n
     return body, count
+
+
+def _is_spring_config(path: str) -> bool:
+    return re.search(r"(?:^|/)application[^/]*\.(?:properties|ya?ml)$", path) is not None
+
+
+def _update_moved_jackson_keys(body: str) -> tuple[str, int]:
+    """Boot 3 date-time / enum feature keys -> their Boot 4 names (same feature, same value)."""
+    count = 0
+
+    def rename(m: re.Match) -> str:
+        nonlocal count
+        feature = m.group(2).upper().replace("-", "_")
+        group = "datetime" if feature in _DATE_TIME_FEATURES else "enum" if feature in _ENUM_FEATURES else None
+        if group is None:
+            return m.group(0)
+        count += 1
+        return f"{m.group(1)}spring.jackson.datatype.{group}.{m.group(2)}"
+
+    return _JACKSON_FEATURE_KEY.sub(rename, body), count
 
 
 def _read(*parts: str) -> str:
@@ -260,10 +305,14 @@ def apply_java_standard(source: str, *, owner: str, repo: str, program_id: str,
     kept = [(("src/test/java/" + p[len("src/main/java/"):]) if p in moved_tests else p, b) for p, b in kept]
     # Boot 3 / Jackson 2 package names -> Boot 4 / Jackson 3
     updated_imports = 0
+    updated_keys = 0
     for i, (p, b) in enumerate(kept):
         if p.endswith(".java"):
             b, n = _update_moved_packages(b)
             kept[i], updated_imports = (p, b), updated_imports + n
+        elif _is_spring_config(p):
+            b, n = _update_moved_jackson_keys(b)
+            kept[i], updated_keys = (p, b), updated_keys + n
     kept = _with_structured_logging(kept)
 
     # Repository-based package names instead of com.example (or whatever the AI chose)
@@ -301,5 +350,6 @@ def apply_java_standard(source: str, *, owner: str, repo: str, program_id: str,
         "dropped_dependencies": dropped,
         "moved_tests": len(moved_tests),
         "updated_imports": updated_imports,
+        "updated_config_keys": updated_keys,
         "file_tree": [p for p, _ in result],
     }

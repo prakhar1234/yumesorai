@@ -1568,7 +1568,7 @@ function TransformStage({
     : activeResult.editIndicator;
   const ic = indicatorColors[badge];
 
-  // e.g. "5 done · 1 failed · 3 not transformed"
+  // e.g. "5 done · 1 failed · 3 skipped (not programs)"
   const counts = { done: 0, failed: 0, cancelled: 0 };
   for (const p of programs) {
     const st = results[p.path]?.status;
@@ -1580,7 +1580,8 @@ function TransformStage({
     `${counts.done} done`,
     counts.failed ? `${counts.failed} failed` : '',
     counts.cancelled ? `${counts.cancelled} cancelled` : '',
-    skippedCount ? `${skippedCount} not transformed` : '',
+    // files the Plan step set aside (screen maps, data, empty files), not programs still to do
+    skippedCount ? `${skippedCount} skipped (not programs)` : '',
   ].filter(Boolean).join(' \u00B7 ');
 
   return (
