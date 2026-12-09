@@ -27,6 +27,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Generator
 
+from services.cobol_precompile import for_gnucobol
 from services.java_standard import STANDARD_VERSION, join_files, split_files
 
 logger = logging.getLogger(__name__)
@@ -522,6 +523,8 @@ class BuildResult:
     errors: str = ""
     # The build tool or runtime is not available on this server (not a code problem)
     environment_missing: bool = False
+    # The program can't run on its own in the sandbox (``errors`` says why); nothing was compiled
+    cannot_run: bool = False
 
 
 @dataclass
@@ -562,6 +565,10 @@ class SandboxRunner:
         elif self.lang == "python":
             name, cmd = "program", "python3 -m py_compile program.py"
         elif self.lang == "cobol":
+            # Terminal-layout sources become standard fixed format, as for the parser (X8)
+            source_code, why_not = for_gnucobol(source_code)
+            if why_not:
+                return BuildResult(False, errors=why_not, cannot_run=True)
             name, cmd = "program", "cobc -x -o program program.cob"
         else:
             return BuildResult(False, errors=f"{self.lang} is not available", environment_missing=True)

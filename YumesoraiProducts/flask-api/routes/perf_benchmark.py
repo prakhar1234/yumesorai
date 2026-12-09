@@ -81,7 +81,8 @@ def perf_benchmark():
             return jsonify(RUNTIME_UNAVAILABLE), 503
         if not cobol_build.success:
             return jsonify({
-                "error": "COBOL build failed",
+                # A program that can't run on its own: show why instead of "build failed"
+                "error": cobol_build.errors if cobol_build.cannot_run else "COBOL build failed",
                 "build_errors": cobol_build.errors,
             }), 422
 

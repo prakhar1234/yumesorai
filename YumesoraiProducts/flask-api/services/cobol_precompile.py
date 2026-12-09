@@ -210,3 +210,51 @@ def precompile(text: str) -> tuple[str, dict]:
         out.append(f"      *YSRC RESUME {resume}")
         i = j + 1
     return "\n".join(out) + "\n", info
+
+
+# ---------------------------------------------------------------------------
+# Running a program on its own in the sandbox (GnuCOBOL)
+# ---------------------------------------------------------------------------
+
+_USING = re.compile(r"\bPROCEDURE\s+DIVISION\s+USING\b", re.IGNORECASE)
+# What each lifted block needs; none of it exists outside the mainframe
+_NEEDS = {"CICS": "CICS", "SQL": "DB2", "DLI": "IMS", "JSON": "IBM Enterprise COBOL", "XML": "IBM Enterprise COBOL"}
+
+
+def _and(items: list[str]) -> str:
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def for_gnucobol(text: str) -> tuple[str, str | None]:
+    """The source ready for ``cobc -x`` (standard fixed format), and why the program can't run on
+    its own in the sandbox, or None.
+
+    A program can't run on its own when it uses EXEC CICS/SQL/DLI or IBM-only JSON/XML statements
+    (the pre-step would replace them with CONTINUE, so it would run but do something else), or when
+    it is a subprogram (``PROCEDURE DIVISION USING``: it needs a caller to pass the data).
+    """
+    source, info = precompile(text)
+    reasons = []
+
+    counts: dict[str, int] = {}
+    needs: list[str] = []
+    for block in info["exec_blocks"]:
+        lang = block["lang"]
+        label = f"{lang} {block['kind']}" if lang in ("JSON", "XML") else f"EXEC {lang}"
+        counts[label] = counts.get(label, 0) + 1
+        need = _NEEDS.get(lang, lang)
+        if need not in needs:
+            needs.append(need)
+    if counts:
+        listing = _and([f"{label} ({n})" for label, n in counts.items()])
+        reasons.append(f"it uses {listing}. {'These need' if sum(counts.values()) > 1 else 'This needs'} "
+                       f"{_and(needs)}, which exist{'s' if len(needs) == 1 else ''} only on the mainframe")
+
+    code = " ".join(ln[7:72] for ln in source.splitlines() if len(ln) > 7 and not _is_comment(ln))
+    if _USING.search(_strip_literals(code)):
+        reasons.append("it is a subprogram (PROCEDURE DIVISION USING), so it runs only when another "
+                       "program calls it with data")
+
+    if not reasons:
+        return source, None
+    return source, "This program can't run on its own in the sandbox: " + "; and ".join(reasons) + "."
