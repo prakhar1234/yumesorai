@@ -473,6 +473,13 @@ export function XformWorkspace({
   // COBOL run state (used in Parity stage)
   const [cobolRunLoading, setCobolRunLoading] = useState(false);
   const [cobolRunError, setCobolRunError] = useState<string | null>(null);
+  // Why the open program can't run in the sandbox (CICS/DB2, subprogram): a note, not an error
+  const [cobolRunNote, setCobolRunNote] = useState<string | null>(null);
+  // A Run COBOL message belongs to the program it was about
+  useEffect(() => {
+    setCobolRunError(null);
+    setCobolRunNote(null);
+  }, [activeTab]);
 
   // Execution benchmark state (used in Performance stage)
   const [benchInput, setBenchInput] = useState('');
@@ -1035,6 +1042,7 @@ export function XformWorkspace({
 
     setCobolRunLoading(true);
     setCobolRunError(null);
+    setCobolRunNote(null);
     try {
       const res = await fetch('/api/demystifier/cobol-run', {
         method: 'POST',
@@ -1047,6 +1055,10 @@ export function XformWorkspace({
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || `API returned ${res.status}`);
+      }
+      if (!data.success && data.cannot_run) {
+        setCobolRunNote(data.build_errors);
+        return;
       }
       if (!data.success) {
         throw new Error(data.build_errors || data.stderr || 'COBOL run failed');
@@ -1237,6 +1249,7 @@ export function XformWorkspace({
             onRunCobol={handleRunCobol}
             cobolRunLoading={cobolRunLoading}
             cobolRunError={cobolRunError}
+            cobolRunNote={cobolRunNote}
           />
         )}
         {stage === 'performance' && (
@@ -2286,6 +2299,7 @@ function ParityStage({
   onRunCobol,
   cobolRunLoading,
   cobolRunError,
+  cobolRunNote,
 }: {
   inputData: string;
   expectedOutput: string;
@@ -2304,6 +2318,7 @@ function ParityStage({
   onRunCobol: () => void;
   cobolRunLoading: boolean;
   cobolRunError: string | null;
+  cobolRunNote: string | null;
 }) {
   const canCompare = expectedOutput.trim().length > 0 && actualOutput.trim().length > 0;
 
@@ -2371,6 +2386,14 @@ function ParityStage({
             <p className="mt-1 text-[10px] text-[#f87171]" style={mono}>
               {cobolRunError}
             </p>
+          )}
+          {cobolRunNote && (
+            <div className="mt-2 px-3 py-2 rounded-md border border-[#9fb0c6]/20 bg-[#9fb0c6]/5 text-[10px] leading-relaxed" style={mono}>
+              <p className="text-[#9fb0c6]">{cobolRunNote}</p>
+              <p className="mt-1 text-[#7a869a]">
+                To test parity, paste the output of a mainframe run into Expected Output, or open a program that runs on its own.
+              </p>
+            </div>
           )}
         </div>
 

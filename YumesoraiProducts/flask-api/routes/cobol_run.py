@@ -48,6 +48,8 @@ def cobol_run():
                 "stdout": "",
                 "stderr": "",
                 "build_errors": build.errors,
+                # Not a failure: the program can't run on its own here (build_errors says why)
+                "cannot_run": build.cannot_run,
             })
 
         result = runner.run(work_dir, test_input)
