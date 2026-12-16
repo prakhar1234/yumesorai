@@ -5,9 +5,9 @@ import { useProductNavigation } from './productNavigation';
 
 const PRODUCTS = [
   { id: 'demystifier', label: 'Demistifier', desc: 'COBOL knowledge graph · impact analysis', icon: '◎' },
-  { id: 'codeflux', label: 'Code Flux', desc: 'Change workflow · impact preview · approvals', icon: '⇌' },
-  { id: 'transformer', label: 'Transformer', desc: 'COBOL → modern language · cloud-ready', icon: '⟿' },
   { id: 'business-review', label: 'Business Review', desc: 'Highlight code · business logic summary', icon: '▤' },
+  { id: 'transformer', label: 'Transformer', desc: 'COBOL → modern language · cloud-ready', icon: '⟿' },
+  { id: 'codeflux', label: 'Code Flux', desc: 'Change workflow · impact preview · approvals', icon: '⇌' },
   { id: 'rad', label: 'RAD', desc: 'Rapid app development · scaffold · deploy', icon: '⚡' },
 ];
 
