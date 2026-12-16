@@ -4,6 +4,7 @@ import { useState, useCallback, useRef } from 'react';
 import { TopBar } from './TopBar';
 import { FluxConnectView } from './FluxConnectView';
 import { ReviewWorkspace } from './ReviewWorkspace';
+import type { ScanSummaryData } from './ScanSummary';
 
 interface SourceFile {
   path: string;
@@ -18,6 +19,7 @@ interface SourcesResult {
   cached: boolean;
   commit_sha: string;
   commit_date: string;
+  scan_summary?: ScanSummaryData | null;
 }
 
 export function BusinessReviewClient() {
@@ -55,6 +57,7 @@ export function BusinessReviewClient() {
           commitSha={sourcesRef.current?.commit_sha || ''}
           commitDate={sourcesRef.current?.commit_date || ''}
           branch={branch}
+          scanSummary={sourcesRef.current?.scan_summary}
           onDisconnect={handleDisconnect}
         />
       )}
