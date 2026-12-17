@@ -2,6 +2,8 @@ export interface GraphNode {
   id: string;
   label: string;
   type: 'program' | 'copybook' | 'table' | 'job' | 'screen';
+  /** Source file path (static analysis); identifies the exact file for this node. */
+  path?: string;
   domain: string;
   color: string;
   risk: number;
@@ -44,6 +46,13 @@ export interface CoverageData {
   missing_files: { path: string; name: string; expected_type: string }[];
   extra_nodes: { id: string; type: string }[];
   by_type: Record<string, { total: number; covered: number; pct: number }>;
+  /** Every file in the repository, scanned or not. */
+  repo_total_files?: number;
+  /** Repository files not scanned (data, docs, images, ...), with counts per reason. */
+  excluded_files?: number;
+  excluded_by_reason?: Record<string, number>;
+  /** How much of the repository the LLM saw (its prompt has a size budget). */
+  llm_input?: { files_sent: number; files_total: number; partial: boolean; char_budget: number; analysis_mode: string };
 }
 
 export const DOMAINS: Domain[] = [

@@ -4,16 +4,16 @@ import { useState } from 'react';
 import { ProductSwitcher } from './ProductSwitcher';
 import { TaskTray } from './background-tasks/TaskTray';
 import { useTestingMode } from './TestingModeContext';
+import type { ProductId } from './productNavigation';
 
 interface TopBarProps {
-  activeProduct: 'demystifier' | 'codeflux' | 'transformer' | 'business-review' | 'rad';
-  onProductChange: (product: string) => void;
+  activeProduct: ProductId;
   searchValue?: string;
   onSearchChange?: (value: string) => void;
   showSearch?: boolean;
 }
 
-export function TopBar({ activeProduct, onProductChange, searchValue, onSearchChange, showSearch }: TopBarProps) {
+export function TopBar({ activeProduct, searchValue, onSearchChange, showSearch }: TopBarProps) {
   const [role, setRole] = useState<'dev' | 'ba'>('dev');
   const { testingMode, setTestingMode } = useTestingMode();
 
@@ -25,7 +25,7 @@ export function TopBar({ activeProduct, onProductChange, searchValue, onSearchCh
           YUMESORAI
         </span>
         <span className="text-[#2a3140]">|</span>
-        <ProductSwitcher active={activeProduct} onChange={onProductChange} />
+        <ProductSwitcher active={activeProduct} />
       </div>
 
       {/* Center: Search */}

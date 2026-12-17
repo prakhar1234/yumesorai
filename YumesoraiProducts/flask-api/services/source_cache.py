@@ -20,6 +20,11 @@ logger = logging.getLogger(__name__)
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "source_cache")
 
+# Bump when the set of scanned files changes (e.g. new file types), so caches
+# written by an older scanner are refetched instead of served forever.
+SCAN_VERSION = 2
+
+
 # How long a request waits for another process's download of the same repo
 # (kept under gunicorn's 300 s worker timeout).
 DOWNLOAD_LOCK_WAIT_SEC = 240
@@ -96,10 +101,14 @@ def get_cached_sources(owner: str, repo: str, branch: str) -> dict | None:
         return None
     try:
         with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except (json.JSONDecodeError, OSError) as e:
         logger.warning("Failed to read cache file %s: %s", path, e)
         return None
+    if data.get("scan_version") != SCAN_VERSION:
+        logger.info("Ignoring source cache %s from an older scanner version", path)
+        return None
+    return data
 
 
 def get_cache_metadata(owner: str, repo: str, branch: str) -> dict | None:
@@ -114,6 +123,8 @@ def get_cache_metadata(owner: str, repo: str, branch: str) -> dict | None:
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if data.get("scan_version") != SCAN_VERSION:
+            return None
         return {
             "commit_sha": data.get("commit_sha", ""),
             "commit_date": data.get("commit_date", ""),
@@ -152,6 +163,7 @@ def _write_response_files(owner: str, repo: str, branch: str, meta: dict, source
         "commit_sha": meta["commit_sha"],
         "fetched_at": meta["fetched_at"],
         "file_count": meta["file_count"],
+        "scan_summary": meta.get("scan_summary"),
     }
 
     def write_gz(tmp: str) -> None:
@@ -178,20 +190,25 @@ def get_cache_meta_fast(owner: str, repo: str, branch: str) -> dict | None:
         return None
     try:
         with open(meta_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            meta = json.load(f)
     except (json.JSONDecodeError, OSError) as e:
         logger.warning("Failed to read cache metadata %s: %s", meta_path, e)
         return None
+    if meta.get("scan_version") != SCAN_VERSION:
+        return None
+    return meta
 
 
 def add_response_files(owner: str, repo: str, branch: str, cached: dict) -> None:
     """Give a cache saved before response files existed its metadata and pre-gzipped response."""
     sources = cached.get("sources", [])
     meta = {
+        "scan_version": cached.get("scan_version"),
         "commit_sha": cached.get("commit_sha", ""),
         "commit_date": cached.get("commit_date", ""),
         "fetched_at": cached.get("fetched_at", ""),
         "file_count": len(sources),
+        "scan_summary": cached.get("scan_summary"),
     }
     _write_response_files(owner, repo, branch, meta, json.dumps(sources, ensure_ascii=False))
 
@@ -203,15 +220,18 @@ def save_sources_cache(
     commit_sha: str,
     sources: list[dict],
     commit_date: str = "",
+    scan_summary: dict | None = None,
 ) -> None:
     """Write the sources cache JSON file to disk, plus its metadata and pre-gzipped response."""
     os.makedirs(CACHE_DIR, exist_ok=True)
     path = _cache_path(owner, repo, branch)
     meta = {
+        "scan_version": SCAN_VERSION,
         "commit_sha": commit_sha,
         "commit_date": commit_date,
         "fetched_at": datetime.now(timezone.utc).isoformat(),
         "file_count": len(sources),
+        "scan_summary": scan_summary,
     }
     sources_json = json.dumps(sources, ensure_ascii=False)  # serialised once for both files
 
@@ -219,7 +239,13 @@ def save_sources_cache(
         with open(tmp, "w", encoding="utf-8") as f:
             _write_json_with_sources(
                 f,
-                {"commit_sha": commit_sha, "commit_date": commit_date, "fetched_at": meta["fetched_at"]},
+                {
+                    "scan_version": SCAN_VERSION,
+                    "commit_sha": commit_sha,
+                    "commit_date": commit_date,
+                    "fetched_at": meta["fetched_at"],
+                    "scan_summary": scan_summary,
+                },
                 sources_json,
             )
 

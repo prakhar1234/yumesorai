@@ -1,9 +1,16 @@
 'use client';
 
-import { useState, useCallback, useRef, useEffect, useMemo, memo } from 'react';
+import { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, memo } from 'react';
+import { renderReviewMarkdown, reviewMarkdownToPlainText } from './reviewMarkdown';
+import type { BrdExportInfo } from './BrdModal';
+import { leaveWithConfirmation, setLeaveGuard, UnsavedEditsDialog, type UnsavedEdits } from './unsavedEdits';
 import { BrdModal, BrdData } from './BrdModal';
+import { SelectionCard, DragLoupe, type SelectionPopup } from './SelectionMagnifier';
+import { codeFileType, countLines, highlightLines, lineColours, splitLines } from './cobolHighlight';
 import { BrdCrossRefPanel } from './BrdCrossRefPanel';
+import { readSSE } from './sse';
 import { useTestingMode } from './TestingModeContext';
+import { ScanSummary, type ScanSummaryData } from './ScanSummary';
 import { ReviewHistoryPanel, ReviewHistoryTabs, type LeftPanelTab } from './ReviewHistoryPanel';
 import { historyKeyFor, linesOf, useReviewHistorySync, type ReviewHistoryEntry } from './reviewHistory';
 
@@ -23,54 +30,314 @@ interface ReviewEntry {
 
 // The server flags a summary it had to cut short (output limit or deadline)
 // with a plain notice; keep it visible at the end of the summary.
-function summaryWithNotice(data: { summary?: string; notice?: string }): string {
-  const summary = data.summary || 'No summary returned.';
-  return data.notice ? `${summary}\n\n⚠ ${data.notice}` : summary;
+function summaryWithNotice(data: { summary?: unknown; notice?: unknown }): string {
+  const summary = typeof data.summary === 'string' && data.summary ? data.summary : 'No summary returned.';
+  return typeof data.notice === 'string' && data.notice ? `${summary}\n\n⚠ ${data.notice}` : summary;
 }
 
 // ---------------------------------------------------------------------------
-// Parse summary text for line references and render as clickable chips
-// Matches patterns like: PARAGRAPH-NAME:123-456, lines 10-20, line 42
+// Streaming requests. Output is shown as it is generated; if the analysis
+// service does not have the streaming routes yet (404), the original JSON
+// endpoints are used instead.
 // ---------------------------------------------------------------------------
+/** A failure explained for the user; `retryable` says whether trying again can help. */
+class RequestError extends Error {
+  retryable: boolean;
+  ref: string;
+
+  constructor(message: string, retryable = false, ref = '') {
+    super(message);
+    this.name = 'RequestError';
+    this.retryable = retryable;
+    this.ref = ref;
+  }
+}
+
+const NETWORK_MESSAGE = "Can't reach Yumesorai — check your connection and try again.";
+
+/** Any thrown value as a RequestError (fetch/stream network failures are TypeErrors). */
+function toRequestError(e: unknown): RequestError {
+  if (e instanceof RequestError) return e;
+  if (e instanceof TypeError) return new RequestError(NETWORK_MESSAGE, true);
+  return new RequestError('Something went wrong. Please try again.', true);
+}
+
+async function postJson(url: string, body: unknown): Promise<Response> {
+  try {
+    return await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new RequestError(NETWORK_MESSAGE, true);
+  }
+}
+
+async function responseError(resp: Response, fallback: string): Promise<RequestError> {
+  const err = await resp.json().catch(() => null) as
+    { error?: string; code?: string; retryable?: boolean; ref?: string } | null;
+  // Explained by the server (short message, whether retrying helps, reference ID)
+  if (err && typeof err.code === 'string' && err.error) {
+    return new RequestError(err.error, err.retryable === true, err.ref ?? '');
+  }
+  // Never show raw server text for server-side failures
+  if (resp.status === 504) return new RequestError('The analysis service took too long to respond. Please try again.', true);
+  if (resp.status >= 500) return new RequestError("Couldn't reach the analysis service. Please try again.", true);
+  return new RequestError(err?.error || fallback, false);
+}
+
+/** RequestError from a Server-Sent Events "error" event. */
+function eventError(data: Record<string, unknown>, fallback: string): RequestError {
+  return new RequestError(
+    typeof data.error === 'string' ? data.error : fallback,
+    data.retryable === true,
+    typeof data.ref === 'string' ? data.ref : '',
+  );
+}
+
+/** Request a business review; `onText` receives the text written so far. Resolves with the final summary. */
+async function fetchReviewSummary(
+  body: Record<string, unknown>,
+  onText: (text: string) => void,
+): Promise<string> {
+  const resp = await postJson('/api/demystifier/business-review/stream', body);
+  if (resp.status === 404) {
+    const legacy = await postJson('/api/demystifier/business-review', body);
+    if (!legacy.ok) throw await responseError(legacy, 'Analysis failed');
+    const data = await legacy.json();
+    return summaryWithNotice(data);
+  }
+  if (!resp.ok) throw await responseError(resp, 'Analysis failed');
+
+  const result: { text: string; summary: string | null } = { text: '', summary: null };
+  await readSSE(resp, (event, data) => {
+    if (event === 'delta' && typeof data.text === 'string') {
+      result.text += data.text;
+      onText(result.text);
+    } else if (event === 'done') {
+      result.summary = summaryWithNotice({ ...data, summary: typeof data.summary === 'string' ? data.summary : result.text });
+    } else if (event === 'error') {
+      throw eventError(data, 'The review could not be completed.');
+    }
+  });
+  if (result.summary === null) {
+    throw new RequestError('The connection closed before the review finished. Please try again.', true);
+  }
+  return result.summary;
+}
+
+/** BRD sections in display order (matches the server). */
+const BRD_SECTION_ORDER = [
+  'purpose', 'business_rules', 'data_inputs_outputs', 'processing_logic',
+  'dependencies', 'error_handling', 'downstream_effects',
+];
+
+function orderBrdSections(sections: Record<string, unknown>): Record<string, unknown> {
+  const ordered: Record<string, unknown> = {};
+  for (const key of BRD_SECTION_ORDER) if (key in sections) ordered[key] = sections[key];
+  for (const key of Object.keys(sections)) if (!(key in ordered)) ordered[key] = sections[key];
+  return ordered;
+}
+
+interface BrdResponse {
+  brd?: BrdData;
+  cached?: boolean;
+  generated_at?: string;
+  failed_sections?: Record<string, string>;
+  /** True when the BRD describes code edited in this session, not GitHub's. */
+  from_edits?: boolean;
+}
+
+interface BrdProgress {
+  key: string;
+  value?: unknown;
+  error?: string;
+  completed: number;
+  total: number;
+}
+
+/** Request a program BRD; `onProgress` is called as each section finishes (or fails). */
+async function fetchProgramBrd(
+  body: Record<string, unknown>,
+  onProgress: (progress: BrdProgress) => void,
+): Promise<BrdResponse> {
+  const resp = await postJson('/api/demystifier/program-brd/stream', body);
+  if (resp.status === 404) {
+    const legacy = await postJson('/api/demystifier/program-brd', body);
+    if (!legacy.ok) throw await responseError(legacy, 'BRD generation failed');
+    return legacy.json();
+  }
+  if (!resp.ok) throw await responseError(resp, 'BRD generation failed');
+
+  const result: { done: BrdResponse | null } = { done: null };
+  await readSSE(resp, (event, data) => {
+    if (event === 'section' || event === 'section_error') {
+      onProgress({
+        key: String(data.key),
+        value: event === 'section' ? data.value : undefined,
+        error: event === 'section_error' ? String(data.error ?? 'failed') : undefined,
+        completed: Number(data.completed) || 0,
+        total: Number(data.total) || BRD_SECTION_ORDER.length,
+      });
+    } else if (event === 'done') {
+      result.done = data as BrdResponse;
+    } else if (event === 'error') {
+      throw eventError(data, 'The BRD could not be generated.');
+    }
+  });
+  if (!result.done) {
+    throw new RequestError('The connection closed before the BRD finished. Please try again.', true);
+  }
+  return result.done;
+}
+
+/** An error with optional Retry and Dismiss buttons. */
+function ErrorNotice({ title, message, onRetry, retryDisabled = false, onDismiss, compact = false }: {
+  title?: string;
+  message: string;
+  onRetry?: () => void;
+  retryDisabled?: boolean;
+  onDismiss?: () => void;
+  compact?: boolean;
+}) {
+  return (
+    <div
+      role="alert"
+      className={`bg-[#ef444420] border border-[#ef4444] rounded-md ${compact ? 'p-2' : 'p-2.5'}`}
+      style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+    >
+      {title && <p className="text-[11px] text-[#ef4444] font-semibold mb-1">{title}</p>}
+      <p className={`${compact ? 'text-[10px]' : 'text-[11px]'} text-[#ef9a9a] leading-relaxed`}>{message}</p>
+      {(onRetry || onDismiss) && (
+        <div className="flex items-center gap-2 mt-2">
+          {onRetry && (
+            <button
+              onClick={onRetry}
+              disabled={retryDisabled}
+              className="text-[10px] px-2 py-0.5 rounded border border-[#ef4444] text-[#ef4444] hover:bg-[#ef444420] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Retry
+            </button>
+          )}
+          {onDismiss && (
+            <button onClick={onDismiss} className="text-[10px] px-1.5 py-0.5 text-[#9fb0c6] hover:text-[#e6edf7] transition-colors">
+              Dismiss
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Text that is still being written; stays scrolled to the newest line. */
+function StreamingText({ text, className }: { text: string; className: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return (
+    <div ref={ref} className={`break-words overflow-y-auto ${className}`} aria-busy="true">
+      {renderReviewMarkdown(text)}
+      <span className="inline-block w-1.5 h-3 ml-0.5 align-middle bg-[#45c4b0] animate-pulse" />
+    </div>
+  );
+}
+
+const BRD_SECTION_LABELS: Record<string, string> = {
+  purpose: 'Purpose',
+  business_rules: 'Business rules',
+  data_inputs_outputs: 'Data inputs/outputs',
+  processing_logic: 'Processing logic',
+  dependencies: 'Dependencies',
+  error_handling: 'Error handling',
+  downstream_effects: 'Downstream effects',
+};
+
+// ---------------------------------------------------------------------------
+// Parse summary text for line references and render as clickable chips
+// Matches patterns like: 1000-READ-ACCOUNT:123-456, MAIN-PARA:42, lines 10-20, line 42
+// ---------------------------------------------------------------------------
+
+/** What a review's line references are checked against: the file it was made from. */
+interface RefContext {
+  lines: string[];
+  /** Paragraph and section names declared in the file (upper case). */
+  labels: Set<string>;
+}
+
+/** Paragraph/section labels: a name ending in '.' in Area A (fixed format) or at column 1 (free format). */
+function buildRefContext(content: string): RefContext {
+  const lines = splitLines(content);
+  const labels = new Set<string>();
+  const label = /^([A-Z0-9][A-Z0-9-]*)(?:\s+SECTION)?\s*\.\s*$/i;
+  for (const line of lines) {
+    if (line.length > 6 && (line[6] === '*' || line[6] === '/')) continue; // comment line
+    const fixed = line.length > 7 ? /^ {0,3}(\S.*)$/.exec(line.slice(7).trimEnd()) : null;
+    const m = (/^\S/.test(line) && label.exec(line.trimEnd())) || (fixed && label.exec(fixed[1]));
+    if (m && /[A-Z]/i.test(m[1])) labels.add(m[1].toUpperCase());
+  }
+  return { lines, labels };
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * A reference is linked only when its lines exist in the reviewed file and, for NAME:lines,
+ * NAME is a paragraph/section of that file or appears on those lines. Without the file
+ * (not loaded) only the line numbers' form is checked.
+ */
+function isRealRef(name: string | null, start: number, end: number, ctx: RefContext | undefined): boolean {
+  if (start < 1 || end < start) return false;
+  if (!ctx) return true;
+  if (end > ctx.lines.length) return false;
+  if (!name) return true;
+  if (ctx.labels.has(name.toUpperCase())) return true;
+  const word = new RegExp(`(^|[^A-Za-z0-9_-])${escapeRegExp(name)}(?![A-Za-z0-9_-])`, 'i');
+  for (let n = start; n <= Math.min(end, start + 500); n++) {
+    if (word.test(ctx.lines[n - 1])) return true;
+  }
+  return false;
+}
+
+// NAME:start[-end] (names may start with digits; a letter is checked below) | line N / lines N-M
+// as whole words. Group 1 is the character before the reference (kept as text).
+const REF_PATTERN = /(^|[^A-Za-z0-9_-])(?:([A-Za-z0-9][A-Za-z0-9_-]*):(\d+)(?:\s*[-–]\s*(\d+))?(?![\d:])|(lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?)(?!\d))/gi;
+
 function renderSummaryWithRefs(
   text: string,
   onNavigate: ((start: number, end: number) => void) | undefined,
+  refContext?: RefContext,
 ): JSX.Element {
   if (!onNavigate) return <>{text}</>;
 
-  // Match: WORD:digits-digits, WORD:digits, lines digits-digits, line digits
-  // Also handles en-dash (–) and parenthesized forms like (lines 42-43)
-  const refPattern = /([A-Z][A-Z0-9_-]{2,}):(\d+)(?:\s*[-–]\s*(\d+))?|(?:lines?\s+)(\d+)(?:\s*[-–]\s*(\d+))?/gi;
-
+  const refPattern = new RegExp(REF_PATTERN.source, 'gi');
   const parts: JSX.Element[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
 
   while ((match = refPattern.exec(text)) !== null) {
-    // Add text before this match
-    if (match.index > lastIndex) {
-      parts.push(<span key={`t${lastIndex}`}>{text.slice(lastIndex, match.index)}</span>);
-    }
+    const refIndex = match.index + match[1].length;
+    const name = match[2] ?? null;
+    if (name !== null && !/[A-Za-z]/.test(name)) continue; // e.g. a time like 10:30
+    const startLine = parseInt(name !== null ? match[3] : match[6], 10);
+    const endText = name !== null ? match[4] : match[7];
+    const endLine = endText ? parseInt(endText, 10) : startLine;
+    if (!isRealRef(name, startLine, endLine, refContext)) continue;
+    const label = text.slice(refIndex, match.index + match[0].length);
 
-    let startLine: number;
-    let endLine: number;
-    let label: string;
-
-    if (match[1]) {
-      // PARAGRAPH:start-end format
-      startLine = parseInt(match[2], 10);
-      endLine = match[3] ? parseInt(match[3], 10) : startLine;
-      label = `${match[1]}:${match[2]}${match[3] ? `-${match[3]}` : ''}`;
-    } else {
-      // "lines X-Y" or "line X" format
-      startLine = parseInt(match[4], 10);
-      endLine = match[5] ? parseInt(match[5], 10) : startLine;
-      label = match[0];
+    // Add text before this reference
+    if (refIndex > lastIndex) {
+      parts.push(<span key={`t${lastIndex}`}>{text.slice(lastIndex, refIndex)}</span>);
     }
 
     parts.push(
       <button
-        key={`r${match.index}`}
+        key={`r${refIndex}`}
         onClick={() => onNavigate(startLine, endLine)}
         className="inline-flex items-center text-[10px] rounded px-1 py-0.5 mx-0.5 transition-colors"
         style={{
@@ -97,54 +364,19 @@ function renderSummaryWithRefs(
 }
 
 // ---------------------------------------------------------------------------
-// Map a DOM selection to code-viewer line numbers (rows carry data-line).
-// An end point at the very start of a row (triple-click, or a drag that stops
-// at the next line's gutter) selects nothing on that row, so it is excluded;
-// likewise a start point at the very end of a non-empty row.
-// ---------------------------------------------------------------------------
-function selectionLineRange(range: Range): { start: number; end: number } | null {
-  const rowAt = (container: Node, offset: number, side: 'start' | 'end'): HTMLElement | null => {
-    let node: Node | null = container;
-    // A boundary between rows (e.g. inside <code>) points at a child row, not into one.
-    if (node instanceof Element && !node.closest('[data-line]')) {
-      node = node.childNodes[side === 'start' ? offset : offset - 1] ?? null;
-    }
-    const el = node instanceof Element ? node : node?.parentElement ?? null;
-    return el?.closest<HTMLElement>('[data-line]') ?? null;
-  };
-
-  const startRow = rowAt(range.startContainer, range.startOffset, 'start');
-  const endRow = rowAt(range.endContainer, range.endOffset, 'end');
-  if (!startRow || !endRow) return null;
-  let start = Number(startRow.dataset.line);
-  let end = Number(endRow.dataset.line);
-  if (!start || !end) return null;
-
-  // The first child of each row is the line-number gutter.
-  const gutterLen = (row: HTMLElement) => row.firstElementChild?.textContent?.length ?? 0;
-  const probe = document.createRange();
-  if (end > start && endRow.contains(range.endContainer)) {
-    probe.setStart(endRow, 0);
-    probe.setEnd(range.endContainer, range.endOffset);
-    if (probe.toString().length <= gutterLen(endRow)) end -= 1;
-  }
-  if (end > start && startRow.contains(range.startContainer)) {
-    probe.setStart(range.startContainer, range.startOffset);
-    probe.setEnd(startRow, startRow.childNodes.length);
-    const codeLen = (startRow.textContent?.length ?? 0) - gutterLen(startRow);
-    if (probe.toString() === '' && codeLen > 0) start += 1;
-  }
-  return { start, end };
-}
-
-// ---------------------------------------------------------------------------
 // Review Card (expandable + downloadable)
 // ---------------------------------------------------------------------------
-function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, defaultExpanded = false }: {
+function ReviewCard({ review, onDismiss, onHighlightLines, refContext, onRegenerate, regenerating = false, liveText = '', defaultExpanded = false }: {
   review: ReviewEntry;
   onDismiss?: (id: number) => void;
   onHighlightLines?: (startLine: number, endLine: number) => void;
+  /** The reviewed file, to link only real line references. */
+  refContext?: RefContext;
   onRegenerate?: (review: ReviewEntry) => void;
+  /** This review is being regenerated; further clicks are ignored. */
+  regenerating?: boolean;
+  /** Text of the new version written so far. */
+  liveText?: string;
   defaultExpanded?: boolean;
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
@@ -159,7 +391,7 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, default
       review.snippet,
       ``,
       `--- Business Logic ---`,
-      review.summary,
+      reviewMarkdownToPlainText(review.summary),
     ].join('\n');
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -202,10 +434,11 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, default
           {onRegenerate && (
             <button
               onClick={() => onRegenerate(review)}
-              className="text-[9px] text-[#5b6577] hover:text-[#45c4b0] transition-colors px-1"
-              title="Regenerate review"
+              disabled={regenerating}
+              className="text-[9px] text-[#5b6577] hover:text-[#45c4b0] transition-colors px-1 disabled:text-[#45c4b0] disabled:cursor-wait"
+              title={regenerating ? 'Regenerating…' : 'Regenerate review'}
             >
-              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+              <svg className={regenerating ? 'animate-spin' : undefined} width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                 <path d="M2 8a6 6 0 0 1 10.3-4.2M14 2v4h-4M14 8a6 6 0 0 1-10.3 4.2M2 14v-4h4" />
               </svg>
             </button>
@@ -233,7 +466,7 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, default
       {/* Snippet */}
       <div className="bg-[#111823] border border-[#232c3c] rounded-md p-2 mb-2">
         <pre
-          className={`text-[10px] text-[#7a869a] whitespace-pre-wrap break-all ${expanded ? 'max-h-none' : 'max-h-12 overflow-hidden'}`}
+          className={`text-[10px] text-[#7a869a] whitespace-pre ${expanded ? 'max-h-none overflow-x-auto' : 'max-h-12 overflow-hidden'}`}
           style={{ fontFamily: "'IBM Plex Mono', monospace" }}
         >
           {expanded ? review.snippet : review.snippet.slice(0, 150)}{!expanded && review.snippet.length > 150 ? '...' : ''}
@@ -246,11 +479,25 @@ function ReviewCard({ review, onDismiss, onHighlightLines, onRegenerate, default
           className="text-[10px] text-[#45c4b0] uppercase tracking-wider block mb-1.5"
           style={{ fontFamily: "'IBM Plex Mono', monospace" }}
         >
-          Business Logic
+          {regenerating ? 'Regenerating…' : 'Business Logic'}
         </span>
-        <div className={`text-[11px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap ${expanded ? '' : 'line-clamp-4'}`}>
-          {renderSummaryWithRefs(review.summary, onHighlightLines)}
-        </div>
+        {regenerating ? (
+          liveText ? (
+            <StreamingText text={liveText} className="text-[11px] text-[#c9d4e3] leading-relaxed max-h-60" />
+          ) : (
+            <div className="text-[11px] text-[#5b6577] flex items-center gap-2">
+              <span className="w-3 h-3 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin" />
+              Analyzing…
+            </div>
+          )
+        ) : (
+          <div className={`relative text-[11px] text-[#dbe4f0] leading-relaxed break-words ${expanded ? '' : 'max-h-[4.75rem] overflow-hidden'}`}>
+            {renderReviewMarkdown(review.summary, (t, k) => <span key={k}>{renderSummaryWithRefs(t, onHighlightLines, refContext)}</span>)}
+            {!expanded && review.summary.length > 200 && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-6 bg-gradient-to-t from-[#0a0e14] to-transparent" />
+            )}
+          </div>
+        )}
       </div>
 
       {/* Expand toggle */}
@@ -283,7 +530,7 @@ interface FileEntry {
   name: string;
   path: string;
   loc: number;
-  type: 'cbl' | 'cpy' | 'jcl' | 'bms';
+  type: 'cbl' | 'cpy' | 'jcl' | 'bms' | 'other';
 }
 
 interface FolderEntry {
@@ -300,6 +547,21 @@ interface SourceFile {
 }
 
 // ---------------------------------------------------------------------------
+// Map the scanner's file type to the tree's display type. Only COBOL programs
+// map to 'cbl' (they get the BRD action); new mainframe artifacts such as DDL,
+// CSD or IMS definitions are 'other' instead of being mistaken for programs.
+// ---------------------------------------------------------------------------
+function fileTypeFor(src: SourceFile): FileEntry['type'] {
+  switch (src.type) {
+    case 'program': return 'cbl';
+    case 'copybook': return 'cpy';
+    case 'job': return 'jcl';
+    case 'screen': return 'bms';
+    default: return 'other';
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Build file tree from source files
 // ---------------------------------------------------------------------------
 function buildFileTree(sources: SourceFile[]): FolderEntry[] {
@@ -312,16 +574,12 @@ function buildFileTree(sources: SourceFile[]): FolderEntry[] {
       folders.set(dir, []);
     }
 
-    const ext = src.ext.toLowerCase();
-    const fileType: FileEntry['type'] = ext === '.cpy' ? 'cpy'
-      : ext === '.jcl' ? 'jcl'
-      : ext === '.bms' ? 'bms'
-      : 'cbl';
+    const fileType = fileTypeFor(src);
 
     folders.get(dir)!.push({
       name: src.path.split('/').pop() || src.name,
       path: src.path,
-      loc: src.content.split('\n').length,
+      loc: countLines(src.content),
       type: fileType,
     });
   }
@@ -342,10 +600,12 @@ function folderOf(path: string): string {
 // ---------------------------------------------------------------------------
 // File tree (memoised: a click redraws only the folders and rows it changes)
 // ---------------------------------------------------------------------------
-const FileTreeRow = memo(function FileTreeRow({ file, selected, brdActive, onSelect, onBrd }: {
+const FileTreeRow = memo(function FileTreeRow({ file, selected, brdActive, edited, draft, onSelect, onBrd }: {
   file: FileEntry;
   selected: boolean;
   brdActive: boolean;
+  edited: boolean;
+  draft: boolean;
   onSelect: (path: string) => void;
   onBrd: (path: string) => void;
 }) {
@@ -364,6 +624,12 @@ const FileTreeRow = memo(function FileTreeRow({ file, selected, brdActive, onSel
           style={{ fontFamily: "'IBM Plex Mono', monospace" }}
         >
           {file.name}
+          {edited && (
+            <span className="ml-1.5 text-[9px] text-[#d29922]" title="Edited in this session (not on GitHub)">edited</span>
+          )}
+          {draft && (
+            <span className="ml-1.5 text-[9px] text-[#58b0ff]" title="Unapplied changes: open the file to Apply edits or Discard">draft</span>
+          )}
         </span>
         <span
           className="text-[9px] text-[#5b6577] ml-2 shrink-0"
@@ -393,17 +659,24 @@ const FileTreeRow = memo(function FileTreeRow({ file, selected, brdActive, onSel
   );
 });
 
-// selectedPath / brdActivePath are passed only to the folder that contains them (else ''),
-// so other folders keep equal props and skip redrawing.
-const FileTreeFolder = memo(function FileTreeFolder({ folder, expanded, selectedPath, brdActivePath, onToggle, onSelect, onBrd }: {
+// selectedPath / brdActivePath are passed only to the folder that contains them (else ''), and
+// editedPaths / draftPaths hold only this folder's paths (newline-joined), so other folders keep
+// equal props and skip redrawing.
+const FileTreeFolder = memo(function FileTreeFolder({
+  folder, expanded, selectedPath, brdActivePath, editedPaths, draftPaths, onToggle, onSelect, onBrd,
+}: {
   folder: FolderEntry;
   expanded: boolean;
   selectedPath: string;
   brdActivePath: string;
+  editedPaths: string;
+  draftPaths: string;
   onToggle: (name: string) => void;
   onSelect: (path: string) => void;
   onBrd: (path: string) => void;
 }) {
+  const edited = useMemo(() => new Set(editedPaths.split('\n')), [editedPaths]);
+  const drafts = useMemo(() => new Set(draftPaths.split('\n')), [draftPaths]);
   return (
     <div>
       <button
@@ -426,6 +699,8 @@ const FileTreeFolder = memo(function FileTreeFolder({ folder, expanded, selected
           file={file}
           selected={selectedPath === file.path}
           brdActive={brdActivePath === file.path}
+          edited={edited.has(file.path)}
+          draft={drafts.has(file.path)}
           onSelect={onSelect}
           onBrd={onBrd}
         />
@@ -435,35 +710,8 @@ const FileTreeFolder = memo(function FileTreeFolder({ folder, expanded, selected
 });
 
 // ---------------------------------------------------------------------------
-// Syntax highlighting
+// Syntax highlighting: cobolHighlight.tsx (colours whole files, see lineHighlights)
 // ---------------------------------------------------------------------------
-function highlightCobolLine(line: string): JSX.Element {
-  const trimmed = line.trimStart();
-
-  if (line.length >= 7 && line[6] === '*') {
-    return <span style={{ color: '#57634f' }}>{line}</span>;
-  }
-  if (trimmed.startsWith('//')) {
-    return <span style={{ color: '#c9a56a' }}>{line}</span>;
-  }
-  if (trimmed.includes('EXEC SQL') || trimmed.includes('END-EXEC') ||
-      trimmed.includes('INSERT INTO') || trimmed.includes('UPDATE ') ||
-      trimmed.includes('SELECT ') || trimmed.includes('DELETE ') ||
-      trimmed.includes('VALUES') || trimmed.includes('WHERE ') ||
-      trimmed.includes('SET ') || trimmed.includes('INTO :') ||
-      trimmed.includes('FROM ')) {
-    return <span style={{ color: '#58b0ff' }}>{line}</span>;
-  }
-  if (trimmed.includes('ANBX') || trimmed.includes("CALL 'ANBX")) {
-    return <span style={{ color: '#d29922' }}>{line}</span>;
-  }
-  if (trimmed.includes('DIVISION') || trimmed.includes('SECTION') ||
-      trimmed.startsWith('COPY ') || trimmed.includes('PROGRAM-ID') ||
-      trimmed.includes('EXEC CICS')) {
-    return <span style={{ color: '#7de0cf' }}>{line}</span>;
-  }
-  return <span style={{ color: '#9fb0c6' }}>{line}</span>;
-}
 
 interface ReviewWorkspaceProps {
   repoUrl: string;
@@ -472,13 +720,14 @@ interface ReviewWorkspaceProps {
   commitSha: string;
   commitDate: string;
   branch: string;
+  scanSummary?: ScanSummaryData | null;
   onDisconnect: () => void;
 }
 
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
-export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commitSha, commitDate, branch, onDisconnect }: ReviewWorkspaceProps) {
+export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commitSha, commitDate, branch, scanSummary, onDisconnect }: ReviewWorkspaceProps) {
   const { testingMode } = useTestingMode();
   // Derived data from pre-fetched sources
   const fileTree = useMemo(() => buildFileTree(initialSources), [initialSources]);
@@ -490,6 +739,13 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     return map;
   }, [initialSources]);
   const [fileContents, setFileContents] = useState<Record<string, string>>(initialFileContents);
+  // The commit the workspace's code comes from; moves forward after "Fetch & Regenerate".
+  const [currentCommitSha, setCurrentCommitSha] = useState(commitSha);
+  // Its date, and whether the code came from the local copy (also updated by "Fetch & Regenerate")
+  const [currentCommitDate, setCurrentCommitDate] = useState(commitDate);
+  const [sourcesFromCache, setSourcesFromCache] = useState(initialCached);
+  // Code as last fetched from GitHub, so files saved in Edit mode can be told apart.
+  const fetchedContents = useRef<Record<string, string>>(initialFileContents);
 
   // Default to first file
   const firstFile = fileTree[0]?.children[0]?.path || '';
@@ -498,11 +754,16 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [selectedText, setSelectedText] = useState('');
   const [selectedLineRange, setSelectedLineRange] = useState<{ start: number; end: number } | null>(null);
-  const [reviewButtonPos, setReviewButtonPos] = useState<{ top: number; left: number } | null>(null);
+  // Latest selection, readable from async handlers (e.g. when a review finishes)
+  const selectedLineRangeRef = useRef<{ start: number; end: number } | null>(null);
+  useEffect(() => { selectedLineRangeRef.current = selectedLineRange; }, [selectedLineRange]);
+  // Where the current selection is (drives the magnified selection card)
+  const [reviewButtonPos, setReviewButtonPos] = useState<SelectionPopup | null>(null);
   const [reviews, setReviews] = useState<ReviewEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const codeRef = useRef<HTMLPreElement>(null);
+  const editorScrollRef = useRef<HTMLDivElement>(null);
   const nextId = useRef(1);
 
   // BRD state
@@ -511,20 +772,81 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [brdLoadingStage, setBrdLoadingStage] = useState('');
   const [brdLoadingDetail, setBrdLoadingDetail] = useState('');
   const [brdError, setBrdError] = useState<string | null>(null);
+  const [brdErrorRetryable, setBrdErrorRetryable] = useState(false);
   const [brdData, setBrdData] = useState<BrdData | null>(null);
   const [brdFilePath, setBrdFilePath] = useState('');
   const [brdCached, setBrdCached] = useState(false);
+  const [brdFromEdits, setBrdFromEdits] = useState(false);
 
   const [brdGeneratedAt, setBrdGeneratedAt] = useState<string>('');
+  // When the shown BRD finished in this browser (exports use it if the server recorded no time)
+  const [brdCompletedAt, setBrdCompletedAt] = useState<string>('');
+  // Progress while BRD sections stream in, and sections that could not be generated
+  const [brdProgress, setBrdProgress] = useState<{ completed: number; total: number } | null>(null);
+  const [brdFailedSections, setBrdFailedSections] = useState<string[]>([]);
+  // Identifies the latest BRD request so a superseded one cannot overwrite it
+  const brdRequestId = useRef(0);
+
+  // Review text shown while it is being written (updated at most once per frame)
+  const [streamingText, setStreamingText] = useState('');
+  const streamFrame = useRef<number | null>(null);
+  const pendingStreamText = useRef('');
+  const showStreamingText = useCallback((text: string) => {
+    pendingStreamText.current = text;
+    if (streamFrame.current === null) {
+      streamFrame.current = requestAnimationFrame(() => {
+        streamFrame.current = null;
+        setStreamingText(pendingStreamText.current);
+      });
+    }
+  }, []);
+  const clearStreamingText = useCallback(() => {
+    if (streamFrame.current !== null) cancelAnimationFrame(streamFrame.current);
+    streamFrame.current = null;
+    pendingStreamText.current = '';
+    setStreamingText('');
+  }, []);
+  useEffect(() => () => {
+    if (streamFrame.current !== null) cancelAnimationFrame(streamFrame.current);
+  }, []);
+
+  // Reviews being regenerated: id -> text of the new version so far. The ref
+  // is the guard (updated synchronously, so a second click is always ignored).
+  const [regenerating, setRegenerating] = useState<Record<number, string>>({});
+  const regeneratingIds = useRef<Set<number>>(new Set());
+  const regenPending = useRef<Record<number, string>>({});
+  const regenFrame = useRef<number | null>(null);
+  const showRegenText = useCallback((id: number, text: string) => {
+    regenPending.current[id] = text;
+    if (regenFrame.current === null) {
+      regenFrame.current = requestAnimationFrame(() => {
+        regenFrame.current = null;
+        const pending = regenPending.current;
+        regenPending.current = {};
+        setRegenerating(prev => {
+          const next = { ...prev };
+          for (const [key, value] of Object.entries(pending)) {
+            if (Number(key) in next) next[Number(key)] = value;
+          }
+          return next;
+        });
+      });
+    }
+  }, []);
+  useEffect(() => () => {
+    if (regenFrame.current !== null) cancelAnimationFrame(regenFrame.current);
+  }, []);
 
   // Freshness check state
   const [brdUpdateAvailable, setBrdUpdateAvailable] = useState(false);
   const [brdLatestCommitInfo, setBrdLatestCommitInfo] = useState<{ sha: string; date: string; message: string } | null>(null);
+  // "Fetch & Regenerate": fetching the latest code, and the outcome message if it did not regenerate
+  const [brdFetching, setBrdFetching] = useState(false);
+  const [brdFetchMessage, setBrdFetchMessage] = useState<{ kind: 'error' | 'info'; text: string } | null>(null);
 
   // Edit mode state
   const [editMode, setEditMode] = useState(false);
   const [editedContent, setEditedContent] = useState<Record<string, string>>({});
-  const [saving, setSaving] = useState(false);
   const [saveConfirmation, setSaveConfirmation] = useState(false);
 
   // Search state
@@ -555,62 +877,117 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     });
   }, []);
 
-  // Handle text selection in the code viewer
-  const handleMouseUp = useCallback(() => {
+  const clearSelectionState = useCallback(() => {
+    setSelectedText('');
+    setSelectedLineRange(null);
+    setReviewButtonPos(null);
+  }, []);
+
+  // Read the current text selection and turn it into a code line range.
+  // Works wherever the mouse is released (the selection may run past the code
+  // and is trimmed to it); a line counts only when part of its code (not its
+  // line-number gutter) is selected, so a triple-click selects exactly 1 line.
+  const readSelection = useCallback(() => {
+    const pre = codeRef.current;
+    const container = pre?.parentElement;
     const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || !selection.toString().trim()) {
-      setSelectedText('');
-      setSelectedLineRange(null);
-      setReviewButtonPos(null);
+    if (!pre || !container || !selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      clearSelectionState();
       return;
     }
-
-    const text = selection.toString().trim();
-    if (text.length < 5) {
-      setSelectedText('');
-      setSelectedLineRange(null);
-      setReviewButtonPos(null);
-      return;
-    }
-
-    // Line numbers come from the rows' data-line attributes. Without a known
-    // range there is nothing reliable to send, so no Review button is shown.
     const range = selection.getRangeAt(0);
-    const lineRange = selectionLineRange(range);
-    if (!lineRange) {
-      setSelectedText('');
-      setSelectedLineRange(null);
-      setReviewButtonPos(null);
+    if (!range.intersectsNode(pre)) {
+      clearSelectionState();
       return;
     }
-    setSelectedText(text);
-    setSelectedLineRange(lineRange);
 
-    // Position the floating button near the end of the selection.
-    const rect = range.getBoundingClientRect();
-    const container = codeRef.current?.parentElement;
-    const containerRect = container?.getBoundingClientRect();
-    if (containerRect && container) {
-      setReviewButtonPos({
-        top: rect.bottom - containerRect.top + container.scrollTop + 4,
-        left: rect.right - containerRect.left - 40,
-      });
-    }
-  }, []);
-
-  // Clear selection when clicking outside
-  useEffect(() => {
-    const handleClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (target.closest('[data-review-button]')) return;
-      // Don't clear if selecting text
-      const selection = window.getSelection();
-      if (selection && !selection.isCollapsed) return;
-      setReviewButtonPos(null);
+    // The part of the selection inside one line's code span
+    const codeRangeIn = (lineEl: Element): Range | null => {
+      const code = lineEl.lastElementChild;
+      if (!code) return null;
+      const r = document.createRange();
+      r.selectNodeContents(code);
+      if (range.compareBoundaryPoints(Range.START_TO_START, r) > 0) r.setStart(range.startContainer, range.startOffset);
+      if (range.compareBoundaryPoints(Range.END_TO_END, r) < 0) r.setEnd(range.endContainer, range.endOffset);
+      return r.collapsed ? null : r;
     };
-    document.addEventListener('click', handleClick);
-    return () => document.removeEventListener('click', handleClick);
-  }, []);
+
+    const hit = Array.from(pre.querySelectorAll<HTMLElement>('[data-line]')).filter(el => range.intersectsNode(el));
+    let first = 0;
+    let last = hit.length - 1;
+    while (first <= last && !codeRangeIn(hit[first])) first++;
+    while (last >= first && !codeRangeIn(hit[last])) last--;
+    if (first > last) {
+      clearSelectionState();
+      return;
+    }
+    const lines = hit.slice(first, last + 1);
+    const text = lines.map(el => codeRangeIn(el)?.toString() ?? '').join('\n');
+    if (!text.trim()) {
+      clearSelectionState();
+      return;
+    }
+    const startLine = Number(lines[0].dataset.line);
+    const endLine = Number(lines[lines.length - 1].dataset.line);
+
+    // Where the mouse was released: end of a downward selection, start of an
+    // upward one. The magnified card is placed next to it.
+    const backward =
+      selection.focusNode === range.startContainer && selection.focusOffset === range.startOffset;
+    const firstRange = codeRangeIn(lines[0]);
+    const lastRange = codeRangeIn(lines[lines.length - 1]);
+    const edgeRange = backward ? firstRange : lastRange;
+    const edgeRects = edgeRange?.getClientRects();
+    const box = container.getBoundingClientRect();
+    const edgeRect = edgeRects && edgeRects.length > 0
+      ? (backward ? edgeRects[0] : edgeRects[edgeRects.length - 1])
+      : (backward ? lines[0] : lines[lines.length - 1]).getBoundingClientRect();
+    const x = (backward ? edgeRect.left : edgeRect.right) - box.left + container.scrollLeft;
+    const selTop = lines[0].getBoundingClientRect().top - box.top + container.scrollTop;
+    const selBottom = lines[lines.length - 1].getBoundingClientRect().bottom - box.top + container.scrollTop;
+
+    // Selected columns on the first and last line (to highlight exactly what is selected)
+    const colOf = (lineEl: Element, node: Node, offset: number) => {
+      const r = document.createRange();
+      r.selectNodeContents(lineEl.lastElementChild as Node);
+      r.setEnd(node, offset);
+      return r.toString().length;
+    };
+    const startCol = firstRange ? colOf(lines[0], firstRange.startContainer, firstRange.startOffset) : 0;
+    const endCol = lastRange ? colOf(lines[lines.length - 1], lastRange.endContainer, lastRange.endOffset) : 0;
+
+    setSelectedText(text);
+    setSelectedLineRange({ start: startLine, end: endLine });
+    setReviewButtonPos({ selTop, selBottom, x, startCol, endCol });
+  }, [clearSelectionState]);
+
+  // Re-read the selection whenever a mouse button or a selection key is
+  // released anywhere on the page (drags often end outside the code area).
+  useEffect(() => {
+    const isReviewAction = (target: EventTarget | null) =>
+      target instanceof Element && target.closest('[data-review-action]') !== null;
+    const onMouseUp = (e: MouseEvent) => {
+      if (isReviewAction(e.target)) return; // pressing a Review button keeps the selection
+      requestAnimationFrame(readSelection); // let the browser finish the selection first
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.shiftKey || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a')) {
+        requestAnimationFrame(readSelection);
+      }
+    };
+    // Starting a new selection in the code hides the previous magnified card.
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 0 && codeRef.current?.contains(e.target as Node)) setReviewButtonPos(null);
+    };
+    document.addEventListener('mouseup', onMouseUp);
+    document.addEventListener('keyup', onKeyUp);
+    document.addEventListener('mousedown', onMouseDown);
+    return () => {
+      document.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('keyup', onKeyUp);
+      document.removeEventListener('mousedown', onMouseDown);
+    };
+  }, [readSelection]);
 
   // Ctrl+F / Cmd+F to open search
   useEffect(() => {
@@ -630,6 +1007,26 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [searchOpen]);
 
+  // Go to lines in a file (review and BRD links): switch to that file without
+  // clearing the highlight, then scroll once its lines have rendered.
+  const [pendingScroll, setPendingScroll] = useState<{ file: string; line: number } | null>(null);
+  const goToLines = useCallback((filePath: string, start: number, end: number) => {
+    const file = filePath || selectedFile;
+    if (file !== selectedFile) {
+      brdNavSwitchRef.current = true;
+      setSelectedFile(file);
+    }
+    setHighlightedLines({ start, end });
+    setPendingScroll({ file, line: start });
+  }, [selectedFile]);
+
+  useEffect(() => {
+    if (!pendingScroll || pendingScroll.file !== selectedFile) return;
+    const el = lineRefs.current.get(pendingScroll.line);
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setPendingScroll(null);
+  }, [pendingScroll, selectedFile]);
+
   // Navigate to lines from a BRD cross-reference chip
   const handleNavigateToLines = useCallback((linesStr: string) => {
     const match = linesStr.match(/^(\d+)(?:\s*-\s*(\d+))?$/);
@@ -637,24 +1034,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     const start = parseInt(match[1], 10);
     const end = match[2] ? parseInt(match[2], 10) : start;
 
-    // Switch to the BRD's file if viewing a different one
-    if (brdFilePath && selectedFile !== brdFilePath) {
-      brdNavSwitchRef.current = true;
-      setSelectedFile(brdFilePath);
-    }
-
-    setHighlightedLines({ start, end });
+    // In the BRD's file (switching to it if viewing a different one)
+    goToLines(brdFilePath ?? '', start, end);
     setActiveLineRange(linesStr);
-
-    // Scroll to the start line (use double-rAF to allow file switch render)
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        const el = lineRefs.current.get(start);
-        if (el) {
-          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-      });
-    });
 
     // Auto-clear after 8 seconds
     const timerId = setTimeout(() => {
@@ -669,26 +1051,10 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     }, 8000);
 
     return () => clearTimeout(timerId);
-  }, [brdFilePath, selectedFile]);
+  }, [brdFilePath, goToLines]);
 
-  // Jump to a line range in any file (review cards and their line chips).
-  // Switching files normally clears the highlight (effect below), so flag the
-  // switch the same way BRD chips do.
-  const navigateToLines = useCallback((filePath: string, start: number, end: number) => {
-    if (filePath && filePath !== selectedFile) {
-      brdNavSwitchRef.current = true;
-      setSelectedFile(filePath);
-    }
-    setHighlightedLines({ start, end });
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
-        lineRefs.current.get(start)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      });
-    });
-  }, [selectedFile]);
-
-  // Clear highlights and exit edit mode when selected file changes
-  // (skip clear if the switch was triggered by a line-reference click)
+  // Clear highlights when selected file changes, and reopen the editor if that file has a draft
+  // (skip both if the switch was triggered by a line-reference link, which shows the code)
   useEffect(() => {
     if (brdNavSwitchRef.current) {
       brdNavSwitchRef.current = false;
@@ -697,29 +1063,54 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     }
     setHighlightedLines(null);
     setActiveLineRange(null);
-    setEditMode(false);
+    setEditMode(hasDraftRef.current(selectedFile));
   }, [selectedFile]);
 
   // Overlay review cards (stacked on the editor)
   const [overlayReviews, setOverlayReviews] = useState<ReviewEntry[]>([]);
+  // Review progress and results float over the code only while the BRD panel hides the
+  // review list; otherwise they appear once, in the side panel, and nothing covers the code.
+  const reviewListVisible = rightPanelMode === 'reviews';
+  const reviewListVisibleRef = useRef(reviewListVisible);
+  reviewListVisibleRef.current = reviewListVisible;
+  useEffect(() => {
+    if (reviewListVisible) setOverlayReviews([]); // now in the list
+  }, [reviewListVisible]);
 
   const dismissOverlayReview = useCallback((id: number) => {
     setOverlayReviews(prev => prev.filter(r => r.id !== id));
   }, []);
 
-  const handleReview = useCallback(async () => {
-    if (!selectedText || !selectedLineRange) return;
+  // The last failed review or regenerate, so Retry can run it again
+  type FailedAction =
+    | { kind: 'review'; snippet: string; filePath: string; startLine: number; endLine: number }
+    | { kind: 'regenerate'; review: ReviewEntry };
+  const [failure, setFailure] = useState<{ message: string; retryable: boolean; action: FailedAction } | null>(null);
+  const reportReviewError = useCallback((e: unknown, action: FailedAction) => {
+    const err = toRequestError(e);
+    setError(err.message);
+    setFailure({ message: err.message, retryable: err.retryable, action });
+  }, []);
+  const dismissError = useCallback(() => {
+    setError(null);
+    setFailure(null);
+  }, []);
 
-    // Build the snippet from the file, not from the DOM selection text: the
-    // browser drops blank lines and the first line's indentation from the
-    // selection, which shifts every line number the server assigns after them.
-    const fileLines = (fileContents[selectedFile] || '').split('\n');
+  const handleReview = useCallback(async () => {
+    if (!selectedText) return;
+
+    // The selection only decides WHICH lines are reviewed; the text is taken
+    // from the file itself. selection.toString() drops blank lines and the
+    // first line's indentation, which shifted every later line number.
+    if (!selectedLineRange) {
+      setError('Select code inside the editor to review it.');
+      setReviewButtonPos(null);
+      return;
+    }
     const startLine = selectedLineRange.start;
-    const endLine = Math.min(selectedLineRange.end, fileLines.length);
-    const snippet = fileLines
-      .slice(startLine - 1, endLine)
-      .map(l => l.replace(/\r$/, ''))
-      .join('\n');
+    const endLine = selectedLineRange.end;
+    const fileLines = splitLines(fileContents[selectedFile] ?? '');
+    const snippet = fileLines.slice(startLine - 1, endLine).join('\n');
     if (!snippet.trim()) return;
 
     setLoading(true);
@@ -729,102 +1120,148 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     // Highlight the selected lines immediately
     setHighlightedLines({ start: startLine, end: endLine });
 
+    clearStreamingText();
     try {
-      const resp = await fetch('/api/demystifier/business-review', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          snippet,
-          file_path: selectedFile,
-          repo_url: repoUrl,
-          start_line: startLine,
-          ...(testingMode && { testing_mode: true }),
-        }),
-      });
-
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: 'Analysis failed' }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
-      }
-
-      const data = await resp.json();
+      const summary = await fetchReviewSummary({
+        snippet,
+        file_path: selectedFile,
+        repo_url: repoUrl,
+        start_line: startLine,
+        ...(testingMode && { testing_mode: true }),
+      }, showStreamingText);
+      const data = { summary };
 
       const entry: ReviewEntry = {
         id: nextId.current++,
         snippet,
         filePath: selectedFile,
-        summary: summaryWithNotice(data),
+        summary: data.summary || 'No summary returned.',
         timestamp: new Date(),
         startLine,
         endLine,
       };
 
       // Add to both the overlay stack and the side panel history
-      setOverlayReviews(prev => [entry, ...prev]);
+      if (!reviewListVisibleRef.current) setOverlayReviews(prev => [entry, ...prev]);
       setReviews(prev => [entry, ...prev]);
 
-      setSelectedText('');
-      setSelectedLineRange(null);
-      window.getSelection()?.removeAllRanges();
+      // Clear the reviewed selection, but keep a newer one the user made while
+      // this review was running so it can be reviewed next.
+      const current = selectedLineRangeRef.current;
+      const selectedOtherLines = current !== null && (current.start !== startLine || current.end !== endLine);
+      if (!selectedOtherLines) {
+        setSelectedText('');
+        setSelectedLineRange(null);
+        setReviewButtonPos(null);
+        window.getSelection()?.removeAllRanges();
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unknown error');
+      reportReviewError(e, { kind: 'review', snippet, filePath: selectedFile, startLine, endLine });
     } finally {
       setLoading(false);
+      clearStreamingText();
     }
-  }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents, testingMode]);
+  }, [selectedText, selectedFile, repoUrl, selectedLineRange, fileContents, testingMode, clearStreamingText, showStreamingText, reportReviewError]);
 
   const handleRegenerate = useCallback(async (oldReview: ReviewEntry) => {
-    setLoading(true);
+    // One regeneration per review: repeated clicks don't start (and pay for) another
+    if (regeneratingIds.current.has(oldReview.id)) return;
+    regeneratingIds.current.add(oldReview.id);
+    setRegenerating(prev => ({ ...prev, [oldReview.id]: '' }));
     setError(null);
 
     setHighlightedLines({ start: oldReview.startLine, end: oldReview.endLine });
 
     try {
-      const resp = await fetch('/api/demystifier/business-review', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          snippet: oldReview.snippet,
-          file_path: oldReview.filePath,
-          repo_url: repoUrl,
-          start_line: oldReview.startLine,
-          ...(testingMode && { testing_mode: true }),
-        }),
-      });
-
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: 'Analysis failed' }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
-      }
-
-      const data = await resp.json();
+      const summary = await fetchReviewSummary({
+        snippet: oldReview.snippet,
+        file_path: oldReview.filePath,
+        repo_url: repoUrl,
+        start_line: oldReview.startLine,
+        ...(testingMode && { testing_mode: true }),
+      }, text => showRegenText(oldReview.id, text));
+      const data = { summary };
 
       const updated: ReviewEntry = {
         ...oldReview,
-        summary: summaryWithNotice(data),
+        summary: data.summary || 'No summary returned.',
         timestamp: new Date(),
       };
 
       setReviews(prev => prev.map(r => r.id === oldReview.id ? updated : r));
       setOverlayReviews(prev => prev.map(r => r.id === oldReview.id ? updated : r));
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unknown error');
+      reportReviewError(e, { kind: 'regenerate', review: oldReview });
+    } finally {
+      regeneratingIds.current.delete(oldReview.id);
+      delete regenPending.current[oldReview.id];
+      setRegenerating(prev => {
+        const next = { ...prev };
+        delete next[oldReview.id];
+        return next;
+      });
+    }
+  }, [repoUrl, testingMode, showRegenText, reportReviewError]);
+
+  // Run a failed new review again (same lines and code; the selection may be gone)
+  const retryReview = useCallback(async (action: Extract<FailedAction, { kind: 'review' }>) => {
+    setLoading(true);
+    setError(null);
+    setFailure(null);
+    setHighlightedLines({ start: action.startLine, end: action.endLine });
+    clearStreamingText();
+    try {
+      const summary = await fetchReviewSummary({
+        snippet: action.snippet,
+        file_path: action.filePath,
+        repo_url: repoUrl,
+        start_line: action.startLine,
+        ...(testingMode && { testing_mode: true }),
+      }, showStreamingText);
+      const entry: ReviewEntry = {
+        id: nextId.current++,
+        snippet: action.snippet,
+        filePath: action.filePath,
+        summary: summary || 'No summary returned.',
+        timestamp: new Date(),
+        startLine: action.startLine,
+        endLine: action.endLine,
+      };
+      if (!reviewListVisibleRef.current) setOverlayReviews(prev => [entry, ...prev]);
+      setReviews(prev => [entry, ...prev]);
+    } catch (e) {
+      reportReviewError(e, action);
     } finally {
       setLoading(false);
+      clearStreamingText();
     }
-  }, [repoUrl, testingMode]);
+  }, [repoUrl, testingMode, clearStreamingText, showStreamingText, reportReviewError]);
 
-  const handleGenerateBrd = useCallback(async (filePath: string) => {
-    // Toggle off if already open for the same file
-    if (rightPanelMode === 'brd' && brdFilePath === filePath) {
-      setRightPanelMode('reviews');
-      setHighlightedLines(null);
-      setActiveLineRange(null);
-      return;
-    }
+  const canRetry = !!failure && failure.retryable && failure.message === error;
+  const handleRetry = useCallback(() => {
+    if (!failure) return;
+    const { action } = failure;
+    setError(null);
+    setFailure(null);
+    if (action.kind === 'review') retryReview(action);
+    else handleRegenerate(action.review);
+  }, [failure, retryReview, handleRegenerate]);
 
-    const programContent = fileContents[filePath];
+
+  /**
+   * Show the BRD for `filePath` (cached or newly generated). `regenerate` passes
+   * code and a commit that are not in state yet (just fetched) and skips the
+   * cached-BRD pre-check.
+   */
+  const generateBrd = useCallback(async (
+    filePath: string,
+    regenerate?: { content: string; commitSha: string },
+  ) => {
+    const programContent = regenerate?.content ?? fileContents[filePath];
+    const programCommit = regenerate?.commitSha ?? currentCommitSha;
     if (!programContent) return;
+    // Edited in this session (differs from the code last fetched from GitHub)?
+    const edited = filePath in fetchedContents.current && programContent !== fetchedContents.current[filePath];
 
     // Switch to BRD panel and ensure the file is selected
     setSelectedFile(filePath);
@@ -832,22 +1269,28 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setBrdData(null);
     setBrdError(null);
     setBrdCached(false);
+    setBrdFromEdits(false);
+    setBrdProgress(null);
+    setBrdFailedSections([]);
+    const requestId = ++brdRequestId.current;
+    const isCurrent = () => brdRequestId.current === requestId;
     setBrdLoading(true);
-    setBrdLoadingStage('Checking for cached BRD...');
-    setBrdLoadingDetail('');
+    setBrdLoadingStage(regenerate ? 'Regenerating BRD from the latest code...' : 'Checking for cached BRD...');
+    setBrdLoadingDetail(regenerate ? 'Sections appear here as each one is ready' : '');
     setRightPanelMode('brd');
     setHighlightedLines(null);
     setActiveLineRange(null);
 
     try {
-      // Pre-check: does a cached BRD exist for this file?
+      // Pre-check: does a cached BRD exist for this file? (Not when regenerating.)
+      // Cache only: GitHub is asked once, after the BRD is shown.
       let hasCachedBrd = false;
       let cachedGeneratedAt = '';
-      try {
+      if (!regenerate) try {
         const checkResp = await fetch('/api/demystifier/program-brd/check-freshness', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath }),
+          body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath, program_content: programContent, cache_only: true }),
         });
         if (checkResp.ok) {
           const checkData = await checkResp.json();
@@ -858,7 +1301,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         // Pre-check failure is non-fatal
       }
 
-      if (hasCachedBrd) {
+      if (regenerate) {
+        // Stage message already set above
+      } else if (hasCachedBrd) {
         const genDate = cachedGeneratedAt
           ? new Date(cachedGeneratedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
             + ', ' + new Date(cachedGeneratedAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
@@ -869,41 +1314,52 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         );
       } else {
         setBrdLoadingStage('No cached BRD — generating via AI...');
-        setBrdLoadingDetail('Full program analysis with LLM · ~30-90s');
+        setBrdLoadingDetail('Sections appear here as each one is ready');
       }
+      if (!isCurrent()) return;
 
-      const resp = await fetch('/api/demystifier/program-brd', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          program_content: programContent,
-          file_path: filePath,
-          repo_url: repoUrl,
-          commit_sha: commitSha,
-          branch,
-          ...(testingMode && { testing_mode: true }),
-        }),
+      const programName = filePath.split('/').pop() || filePath;
+      const programId = programName.replace('.cbl', '').replace('.CBL', '');
+      const data = await fetchProgramBrd({
+        program_content: programContent,
+        file_path: filePath,
+        repo_url: repoUrl,
+        commit_sha: programCommit,
+        branch,
+        edited,
+        ...(testingMode && { testing_mode: true }),
+      }, progress => {
+        if (!isCurrent()) return;
+        setBrdProgress({ completed: progress.completed, total: progress.total });
+        if (progress.error !== undefined) {
+          setBrdFailedSections(prev => [...prev, progress.key]);
+          return;
+        }
+        // Show each section as soon as it arrives
+        setBrdData(prev => ({
+          program_id: prev?.program_id ?? programId,
+          program_name: prev?.program_name ?? programName,
+          sections: orderBrdSections({ ...(prev?.sections ?? {}), [progress.key]: progress.value }),
+        }));
       });
+      if (!isCurrent()) return;
 
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: 'BRD generation failed' }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
-      }
-
-      const data = await resp.json();
       if (data.brd) {
+        setBrdFailedSections(Object.keys(data.failed_sections ?? {}));
         setBrdData(data.brd);
         setBrdCached(data.cached ?? false);
+        setBrdFromEdits(data.from_edits ?? edited);
         setBrdGeneratedAt(data.generated_at ?? '');
+        setBrdCompletedAt(new Date().toISOString());
         setBrdUpdateAvailable(false);
         setBrdLatestCommitInfo(null);
 
-        // Auto-check freshness when serving from cache
-        if (data.cached) {
+        // Auto-check freshness when serving GitHub's code from cache
+        if (data.cached && !(data.from_edits ?? edited)) {
           fetch('/api/demystifier/program-brd/check-freshness', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath }),
+            body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath, program_content: programContent }),
           })
             .then(r => r.ok ? r.json() : null)
             .then(freshness => {
@@ -922,11 +1378,30 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         setBrdError('No BRD data returned from API');
       }
     } catch (e) {
-      setBrdError(e instanceof Error ? e.message : 'Unknown error');
+      if (isCurrent()) {
+        const err = toRequestError(e);
+        setBrdError(err.message);
+        setBrdErrorRetryable(err.retryable);
+      }
     } finally {
-      setBrdLoading(false);
+      if (isCurrent()) {
+        setBrdLoading(false);
+        setBrdProgress(null);
+      }
     }
-  }, [repoUrl, commitSha, branch, rightPanelMode, brdFilePath, fileContents, testingMode]);
+  }, [repoUrl, currentCommitSha, branch, fileContents, testingMode]);
+
+  // BRD button: opens the BRD, or closes the panel if this file's BRD is already open
+  const handleGenerateBrd = useCallback(async (filePath: string) => {
+    if (rightPanelMode === 'brd' && brdFilePath === filePath) {
+      setRightPanelMode('reviews');
+      setHighlightedLines(null);
+      setActiveLineRange(null);
+      return;
+    }
+    setBrdFetchMessage(null);
+    await generateBrd(filePath);
+  }, [rightPanelMode, brdFilePath, generateBrd]);
 
   // Close BRD panel and return to reviews
   const handleCloseBrdPanel = useCallback(() => {
@@ -940,6 +1415,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setBrdModalOpen(true);
   }, []);
 
+  // "Fetch & Regenerate": fetch the latest code from GitHub, move the workspace
+  // to it, then regenerate this program's BRD from it. The current BRD stays
+  // visible until the new one starts; on failure it stays and the banner remains.
   // Open a past review from the History tab: show it expanded in the side
   // panel, switch to its file and highlight its lines.
   const handleOpenHistoryEntry = useCallback((h: ReviewHistoryEntry) => {
@@ -955,64 +1433,80 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setExpandedReviewId(id);
     setRightPanelMode('reviews');
     if (content === undefined) return;
-    if (h.filePath !== selectedFile) {
-      brdNavSwitchRef.current = true; // keep the highlight through the file switch
-      setSelectedFile(h.filePath);
-    }
-    setHighlightedLines({ start: h.startLine, end: h.endLine });
     setActiveLineRange(null);
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      lineRefs.current.get(h.startLine)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }));
-  }, [fileContents, selectedFile, historyIdOf]);
+    goToLines(h.filePath, h.startLine, h.endLine);
+  }, [fileContents, historyIdOf, goToLines]);
 
-  // Handle "Fetch & Regenerate" — re-triggers BRD generation which will miss cache
-  const handleFetchAndRegenerate = useCallback(() => {
-    setBrdUpdateAvailable(false);
-    setBrdLatestCommitInfo(null);
-    if (brdFilePath) {
-      // Reset BRD state so it regenerates
-      setBrdData(null);
-      setBrdCached(false);
-      setBrdGeneratedAt('');
-      handleGenerateBrd(brdFilePath);
-    }
-  }, [brdFilePath, handleGenerateBrd]);
-
-  // Handle saving edited code
-  const handleSaveCode = useCallback(async () => {
-    if (!selectedFile || !editedContent[selectedFile]) return;
-
-    setSaving(true);
+  const handleFetchAndRegenerate = useCallback(async () => {
+    const filePath = brdFilePath;
+    if (!filePath || brdFetching) return;
+    setBrdFetching(true);
+    setBrdFetchMessage(null);
     try {
-      const resp = await fetch('/api/demystifier/program-brd/save-code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          repo_url: repoUrl,
-          branch,
-          file_path: selectedFile,
-          content: editedContent[selectedFile],
-          commit_sha: commitSha,
-        }),
-      });
-
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: 'Save failed' }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
+      const resp = await postJson('/api/demystifier/sources', { repo_url: repoUrl, branch });
+      if (!resp.ok) throw await responseError(resp, 'Could not fetch the latest code');
+      const data = await resp.json();
+      const sources: { path: string; content: string }[] = data.sources || [];
+      const latestCommit: string = data.commit_sha || '';
+      if (sources.length === 0 || !latestCommit || latestCommit === 'unknown') {
+        throw new Error('GitHub did not return the latest code. Please try again.');
       }
 
-      // Update local file contents with the edited version
-      setFileContents(prev => ({ ...prev, [selectedFile]: editedContent[selectedFile] }));
-      setEditMode(false);
-      setSaveConfirmation(true);
-      setTimeout(() => setSaveConfirmation(false), 3000);
+      if (latestCommit === currentCommitSha) {
+        // Nothing newer on GitHub: keep the current BRD, spend nothing.
+        setBrdUpdateAvailable(false);
+        setBrdLatestCommitInfo(null);
+        setBrdFetchMessage({ kind: 'info', text: 'Already up to date: GitHub has no newer code for this repository.' });
+        return;
+      }
+
+      // Take GitHub's version of every file, except files saved in Edit mode.
+      const merged = { ...fileContents };
+      for (const src of sources) {
+        const savedEdit = src.path in fileContents && fileContents[src.path] !== fetchedContents.current[src.path];
+        if (!savedEdit) merged[src.path] = src.content;
+        fetchedContents.current[src.path] = src.content;
+      }
+      const content = merged[filePath];
+      if (!content) throw new Error(`${filePath} is no longer in the repository.`);
+
+      setFileContents(merged);
+      setCurrentCommitSha(latestCommit);
+      setCurrentCommitDate(typeof data.commit_date === 'string' ? data.commit_date : '');
+      setSourcesFromCache(data.cached === true);
+      setBrdUpdateAvailable(false);
+      setBrdLatestCommitInfo(null);
+      setBrdFetching(false);
+      await generateBrd(filePath, { content, commitSha: latestCommit });
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Save failed');
+      setBrdFetchMessage({ kind: 'error', text: e instanceof Error ? e.message : 'Could not fetch the latest code' });
     } finally {
-      setSaving(false);
+      setBrdFetching(false);
     }
-  }, [selectedFile, editedContent, repoUrl, branch, commitSha]);
+  }, [brdFilePath, brdFetching, repoUrl, branch, currentCommitSha, fileContents, generateBrd]);
+
+  // Apply edits to this session only. Nothing is stored on the server: edits
+  // there were shared by every user and never read back, and BRDs of edited
+  // code are cached separately (by content), so they can't pass as GitHub's.
+  const handleSaveCode = useCallback(() => {
+    if (!selectedFile || editedContent[selectedFile] === undefined) return;
+    setFileContents(prev => ({ ...prev, [selectedFile]: editedContent[selectedFile] }));
+    setEditMode(false);
+    setSaveConfirmation(true);
+    setTimeout(() => setSaveConfirmation(false), 3000);
+  }, [selectedFile, editedContent]);
+
+  // Put the GitHub version of the open file back (drops applied edits)
+  const handleRevertToGithub = useCallback(() => {
+    const original = fetchedContents.current[selectedFile];
+    if (original === undefined) return;
+    setFileContents(prev => ({ ...prev, [selectedFile]: original }));
+    setEditedContent(prev => {
+      const next = { ...prev };
+      delete next[selectedFile];
+      return next;
+    });
+  }, [selectedFile]);
 
   // Handle discarding edits
   const handleDiscardEdits = useCallback(() => {
@@ -1033,9 +1527,114 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   }, [selectedFile, editedContent, fileContents]);
 
   const hasUnsavedChanges = editMode && editedContent[selectedFile] !== fileContents[selectedFile];
+  const isEdited = (path: string) =>
+    path in fetchedContents.current && fileContents[path] !== undefined && fileContents[path] !== fetchedContents.current[path];
+  const selectedFileEdited = isEdited(selectedFile);
+  // Typed in the editor but not applied (kept when switching files)
+  const hasDraft = (path: string) =>
+    editedContent[path] !== undefined && editedContent[path] !== fileContents[path];
+  const hasDraftRef = useRef(hasDraft);
+  hasDraftRef.current = hasDraft;
+
+  // Edits that exist only in this session. Leaving (Disconnect, switching product) asks first;
+  // closing or reloading the tab gets the browser's leave-page prompt.
+  const draftCount = Object.keys(editedContent).filter(hasDraft).length;
+  const appliedCount = Object.keys(fileContents).filter(isEdited).length;
+  const unsavedRef = useRef<UnsavedEdits>({ drafts: 0, applied: 0 });
+  unsavedRef.current = { drafts: draftCount, applied: appliedCount };
+  const [pendingLeave, setPendingLeave] = useState<{ label: string; leave: () => void; unsaved: UnsavedEdits } | null>(null);
+  useEffect(() => setLeaveGuard((proceed, label) => {
+    const unsaved = unsavedRef.current;
+    if (unsaved.drafts + unsaved.applied === 0) return false;
+    setPendingLeave({ label, leave: proceed, unsaved });
+    return true;
+  }), []);
+  const stayOnPage = useCallback(() => setPendingLeave(null), []);
+  useEffect(() => {
+    if (draftCount + appliedCount === 0) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [draftCount, appliedCount]);
+
+  // Built once per file version, for checking review line references
+  const refContexts = useRef(new Map<string, { text: string; ctx: RefContext }>());
+  const refContextFor = useCallback((filePath: string): RefContext | undefined => {
+    const text = fileContents[filePath];
+    if (text === undefined) return undefined;
+    const cached = refContexts.current.get(filePath);
+    if (cached && cached.text === text) return cached.ctx;
+    const ctx = buildRefContext(text);
+    refContexts.current.set(filePath, { text, ctx });
+    return ctx;
+  }, [fileContents]);
+
+  // What BRD exports state about the shown BRD (same facts as the panel's labels and banner)
+  const brdExportInfo = useMemo<BrdExportInfo>(() => ({
+    generatedAt: brdGeneratedAt || brdCompletedAt,
+    fromEdits: brdFromEdits,
+    changedOnGitHub: brdUpdateAvailable && brdLatestCommitInfo ? { date: brdLatestCommitInfo.date ?? '' } : null,
+  }), [brdGeneratedAt, brdCompletedAt, brdFromEdits, brdUpdateAvailable, brdLatestCommitInfo]);
+
+  // Each file's scroll position this session (code view and editor). A file opened for the
+  // first time starts at the top; returning restores it. Restored before paint; link jumps
+  // scroll afterwards (pendingScroll effect), so they still land on their lines.
+  const editorRef = useRef<HTMLTextAreaElement>(null);
+  const scrollPositions = useRef(new Map<string, { view?: [number, number]; edit?: [number, number] }>());
+  // The file whose position scroll events belong to (set before restoring, so a scroll
+  // event caused by switching files is never saved under the previous file)
+  const scrollFileRef = useRef(selectedFile);
+  const rememberScroll = (mode: 'view' | 'edit', el: HTMLElement) => {
+    const saved = scrollPositions.current.get(scrollFileRef.current) ?? {};
+    saved[mode] = [el.scrollTop, el.scrollLeft];
+    scrollPositions.current.set(scrollFileRef.current, saved);
+  };
+  useLayoutEffect(() => {
+    scrollFileRef.current = selectedFile;
+    const saved = scrollPositions.current.get(selectedFile);
+    const box = codeRef.current?.parentElement;
+    if (!editMode && box) {
+      const [top, left] = saved?.view ?? [0, 0];
+      box.scrollTop = top;
+      box.scrollLeft = left;
+    }
+    const editor = editorRef.current;
+    if (editMode && editor) {
+      const [top, left] = saved?.edit ?? [0, 0];
+      editor.scrollTop = top;
+      editor.scrollLeft = left;
+    }
+  }, [selectedFile, editMode]);
+  useEffect(() => {
+    const box = codeRef.current?.parentElement;
+    if (editMode || !box) return;
+    const save = () => {
+      const saved = scrollPositions.current.get(scrollFileRef.current) ?? {};
+      saved.view = [box.scrollTop, box.scrollLeft];
+      scrollPositions.current.set(scrollFileRef.current, saved);
+    };
+    box.addEventListener('scroll', save, { passive: true });
+    return () => box.removeEventListener('scroll', save);
+  }, [editMode]);
 
   const content = fileContents[selectedFile] || '      * File content not available';
-  const lines = content.split('\n');
+  const lines = splitLines(content);
+  // Colours for the whole file (SQL blocks span lines; comments depend on the file type)
+  const lineHighlights = useMemo(
+    () => highlightLines(splitLines(content), codeFileType(selectedFile)),
+    [content, selectedFile],
+  );
+  const lineColourList = useMemo(
+    () => lineColours(splitLines(content), codeFileType(selectedFile)),
+    [content, selectedFile],
+  );
+  const colourOfLine = useCallback(
+    (_text: string, lineNumber: number) => lineColourList[lineNumber - 1] ?? lineColourList[0] ?? '#9fb0c6',
+    [lineColourList],
+  );
   const fileEntry = fileTree.flatMap(f => f.children).find(f => f.path === selectedFile);
 
   // Compute search matches (line numbers that contain the query)
@@ -1071,6 +1670,9 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const generateBrdStable = useCallback((path: string) => generateBrdRef.current(path), []);
   const selectedFolder = folderOf(selectedFile);
   const brdActiveFolder = rightPanelMode === 'brd' && brdFilePath ? folderOf(brdFilePath) : null;
+  const editedList = Object.keys(fileContents).filter(isEdited);
+  const draftList = Object.keys(editedContent).filter(hasDraft);
+  const pathsIn = (list: string[], folder: string) => list.filter(p => folderOf(p) === folder).join('\n');
 
   // Empty state: no sources loaded
   if (initialSources.length === 0) {
@@ -1108,7 +1710,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               Repository
             </span>
             <button
-              onClick={onDisconnect}
+              onClick={() => leaveWithConfirmation(onDisconnect, 'Disconnect anyway')}
               className="text-[10px] text-[#5b6577] hover:text-[#9fb0c6] transition-colors"
               style={{ fontFamily: "'IBM Plex Mono', monospace" }}
             >
@@ -1119,30 +1721,43 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
             className="text-[11px] text-[#9fb0c6] mt-1 truncate"
             style={{ fontFamily: "'IBM Plex Mono', monospace" }}
           >
-            {repoUrl.replace(/^https?:\/\//, '').replace(/^github\.com\//, '')}
+            {repoUrl.replace(/^https?:\/\//, '').replace(/^github\.com\//, '').replace(/\/+$/, '').replace(/\.git$/, '')}
           </p>
           <div className="flex items-center gap-1.5 mt-1 flex-wrap">
             <span
               className={`inline-block text-[9px] px-1.5 py-0.5 rounded ${
-                initialCached
+                sourcesFromCache
                   ? 'text-[#45c4b0] bg-[#45c4b018]'
                   : 'text-[#58b0ff] bg-[#58b0ff18]'
               }`}
               style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+              title={sourcesFromCache
+                ? 'Loaded from the local copy; GitHub has no newer commit'
+                : 'Just downloaded from GitHub'}
             >
-              {initialCached ? 'Cached' : 'Fresh'}
+              {sourcesFromCache ? 'Cached' : 'Fresh'}
             </span>
-            {commitDate && (
+            {currentCommitDate && !Number.isNaN(new Date(currentCommitDate).getTime()) ? (
               <span
                 className="text-[9px] text-[#5b6577]"
                 style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-                title={`Last commit: ${new Date(commitDate).toLocaleString()}`}
+                title={`Last commit: ${new Date(currentCommitDate).toLocaleString()}${
+                  currentCommitSha && currentCommitSha !== 'unknown' ? ` (${currentCommitSha.slice(0, 7)})` : ''
+                }`}
               >
-                {new Date(commitDate).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}{', '}
-                {new Date(commitDate).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}
+                Last commit {new Date(currentCommitDate).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}
               </span>
-            )}
+            ) : currentCommitSha && currentCommitSha !== 'unknown' ? (
+              <span
+                className="text-[9px] text-[#5b6577]"
+                style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                title={`Last commit ${currentCommitSha} (date not recorded)`}
+              >
+                Commit {currentCommitSha.slice(0, 7)}
+              </span>
+            ) : null}
           </div>
+          <ScanSummary summary={scanSummary} />
         </div>
 
         <ReviewHistoryTabs historyKey={historyKey} tab={leftTab} onTabChange={setLeftTab} />
@@ -1158,6 +1773,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               expanded={expandedFolders.has(folder.name)}
               selectedPath={selectedFolder === folder.name ? selectedFile : ''}
               brdActivePath={brdActiveFolder === folder.name ? brdFilePath : ''}
+              editedPaths={pathsIn(editedList, folder.name)}
+              draftPaths={pathsIn(draftList, folder.name)}
               onToggle={toggleFolder}
               onSelect={setSelectedFile}
               onBrd={generateBrdStable}
@@ -1193,27 +1810,50 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           )}
           <div className="ml-auto flex items-center gap-2">
             {saveConfirmation && (
-              <span className="text-[10px] text-[#45c4b0]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                Saved
+              <span
+                className="text-[10px] text-[#45c4b0] whitespace-nowrap"
+                style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                title="Your edits are used in this session only; nothing is saved to GitHub"
+              >
+                Applied · this session only
               </span>
+            )}
+            {selectedFileEdited && !editMode && (
+              <>
+                <span
+                  className="text-[9px] text-[#d29922] px-1.5 py-0.5 rounded border border-[#d2992240] bg-[#d2992210] whitespace-nowrap"
+                  style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                  title="Edited in this session only; GitHub's version is unchanged"
+                >
+                  Edited
+                </span>
+                <button
+                  onClick={handleRevertToGithub}
+                  className="text-[10px] text-[#9fb0c6] hover:text-[#e6edf7] px-1.5 py-0.5 rounded transition-colors whitespace-nowrap"
+                  style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                  title="Discard the applied edits and show GitHub's version"
+                >
+                  Revert
+                </button>
+              </>
             )}
             {editMode ? (
               <>
                 <button
                   onClick={handleSaveCode}
-                  disabled={saving || !hasUnsavedChanges}
+                  disabled={!hasUnsavedChanges}
+                  title="Use these edits for this session (they are not saved to GitHub)"
                   className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
-                    saving || !hasUnsavedChanges
+                    !hasUnsavedChanges
                       ? 'text-[#5b6577] bg-[#1e2736] cursor-not-allowed'
                       : 'text-[#0a0e14] bg-[#45c4b0] hover:bg-[#3aad9c]'
                   }`}
                   style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                 >
-                  {saving ? 'Saving...' : 'Save'}
+                  Apply edits
                 </button>
                 <button
                   onClick={handleDiscardEdits}
-                  disabled={saving}
                   className="text-[10px] text-[#9fb0c6] hover:text-[#e6edf7] px-2 py-0.5 rounded transition-colors"
                   style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                 >
@@ -1222,9 +1862,35 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               </>
             ) : (
               <>
-                <span className="text-[10px] text-[#5b6577]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                  Select code to review
-                </span>
+                {/* Always-visible Review action: enabled while lines are selected */}
+                {loading ? (
+                  <button
+                    data-review-action
+                    disabled
+                    className="text-[10px] px-2.5 py-0.5 rounded text-[#7a869a] bg-[#1e2736] cursor-not-allowed"
+                    style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                    title="A review is in progress"
+                  >
+                    Analyzing…
+                  </button>
+                ) : selectedLineRange ? (
+                  <button
+                    data-review-action
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => handleReview()}
+                    className="text-[10px] px-2.5 py-0.5 rounded font-semibold text-[#0a0e14] bg-[#45c4b0] hover:bg-[#3aad9c] transition-colors"
+                    style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                    title="Get a business logic summary of the selected lines"
+                  >
+                    {selectedLineRange.start === selectedLineRange.end
+                      ? `Review line ${selectedLineRange.start}`
+                      : `Review lines ${selectedLineRange.start}–${selectedLineRange.end}`}
+                  </button>
+                ) : (
+                  <span className="text-[10px] text-[#5b6577]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                    Select code to review
+                  </span>
+                )}
                 {fileEntry?.type === 'cbl' && (
                   <button
                     onClick={() => handleGenerateBrd(selectedFile)}
@@ -1315,9 +1981,11 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
           </div>
         )}
 
-        <div className="flex-1 overflow-auto bg-[#0a0e14] relative">
+        <div ref={editorScrollRef} className="flex-1 overflow-auto bg-[#0a0e14] relative">
           {editMode ? (
             <textarea
+              ref={editorRef}
+              onScroll={(e) => rememberScroll('edit', e.currentTarget)}
               value={editedContent[selectedFile] ?? content}
               onChange={(e) => setEditedContent(prev => ({ ...prev, [selectedFile]: e.target.value }))}
               className="w-full h-full bg-[#0a0e14] text-[#9fb0c6] text-[12px] leading-[1.6] p-0 pl-14 resize-none outline-none border-none"
@@ -1330,7 +1998,6 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 ref={codeRef}
                 className="text-[12px] leading-[1.6] relative"
                 style={{ fontFamily: "'IBM Plex Mono', monospace" }}
-                onMouseUp={handleMouseUp}
               >
                 <code>
                   {lines.map((line, i) => {
@@ -1371,35 +2038,46 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                         >
                           {lineNum}
                         </span>
-                        {highlightCobolLine(line)}
+                        {lineHighlights[i]}
                       </div>
                     );
                   })}
                 </code>
               </pre>
 
-              {/* Floating Review button */}
-              {reviewButtonPos && !loading && (
-                <button
-                  data-review-button
-                  onClick={handleReview}
-                  className="absolute z-30 px-3 py-1.5 bg-[#45c4b0] hover:bg-[#3aad9c] text-[#0a0e14] font-semibold text-[11px] rounded-md shadow-lg transition-colors"
-                  style={{
-                    top: reviewButtonPos.top,
-                    left: Math.max(0, reviewButtonPos.left),
-                    fontFamily: "'IBM Plex Mono', monospace",
-                  }}
-                >
-                  Review
-                </button>
+              {/* Magnified view of the selection, with the Review action */}
+              {reviewButtonPos && selectedLineRange && (
+                <SelectionCard
+                  containerRef={editorScrollRef}
+                  lines={splitLines(fileContents[selectedFile] ?? '').slice(selectedLineRange.start - 1, selectedLineRange.end)}
+                  startLine={selectedLineRange.start}
+                  popup={reviewButtonPos}
+                  loading={loading}
+                  onReview={() => handleReview()}
+                  onClose={() => { window.getSelection()?.removeAllRanges(); clearSelectionState(); }}
+                  colorFor={colourOfLine}
+                />
               )}
+              {/* Magnifier that follows the mouse while a selection is being dragged */}
+              <DragLoupe preRef={codeRef} colorFor={colourOfLine} />
             </>
           )}
         </div>
 
         {/* Overlay review cards — stacked on the editor */}
-        {(overlayReviews.length > 0 || loading) && (
+        {!reviewListVisible && (overlayReviews.length > 0 || loading || !!error) && (
           <div className="absolute bottom-10 right-4 z-40 flex flex-col-reverse gap-2 max-h-[60%] overflow-y-auto" style={{ width: 340 }}>
+            {error && !loading && (
+              <div className="shadow-xl rounded-md" style={{ backgroundColor: '#111823' }}>
+                <ErrorNotice
+                  title="Review failed"
+                  message={error}
+                  compact
+                  onRetry={canRetry ? handleRetry : undefined}
+                  onDismiss={dismissError}
+                />
+              </div>
+            )}
             {loading && (
               <div
                 className="rounded-lg border border-[#232c3c] shadow-xl p-3"
@@ -1407,11 +2085,15 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               >
                 <div className="flex items-center gap-2 mb-2">
                   <div className="w-3 h-3 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin" />
-                  <span className="text-[11px] text-[#7a869a]">Analyzing...</span>
+                  <span className="text-[11px] text-[#7a869a]">{streamingText ? 'Writing review...' : 'Analyzing...'}</span>
                 </div>
-                <pre className="text-[10px] text-[#5b6577] whitespace-pre-wrap break-all max-h-12 overflow-hidden">
-                  {selectedText.slice(0, 150)}{selectedText.length > 150 ? '...' : ''}
-                </pre>
+                {streamingText ? (
+                  <StreamingText text={streamingText} className="text-[11px] text-[#c9d4e3] leading-relaxed max-h-48" />
+                ) : (
+                  <pre className="text-[10px] text-[#5b6577] whitespace-pre max-h-12 overflow-hidden">
+                    {selectedText.slice(0, 150)}{selectedText.length > 150 ? '...' : ''}
+                  </pre>
+                )}
               </div>
             )}
             {overlayReviews.map((review, i) => (
@@ -1432,10 +2114,11 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       onClick={() => handleRegenerate(review)}
-                      className="text-[#5b6577] hover:text-[#45c4b0] transition-colors px-1"
-                      title="Regenerate review"
+                      disabled={review.id in regenerating}
+                      className="text-[#5b6577] hover:text-[#45c4b0] transition-colors px-1 disabled:text-[#45c4b0] disabled:cursor-wait"
+                      title={review.id in regenerating ? 'Regenerating…' : 'Regenerate review'}
                     >
-                      <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                      <svg className={review.id in regenerating ? 'animate-spin' : undefined} width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
                         <path d="M2 8a6 6 0 0 1 10.3-4.2M14 2v4h-4M14 8a6 6 0 0 1-10.3 4.2M2 14v-4h4" />
                       </svg>
                     </button>
@@ -1449,18 +2132,33 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 </div>
                 <div className="px-3 pb-1">
                   <div className="bg-[#0a0e14] border border-[#1e2736] rounded p-1.5 mb-1.5">
-                    <pre className="text-[9px] text-[#7a869a] whitespace-pre-wrap break-all max-h-10 overflow-hidden">
+                    <pre className="text-[9px] text-[#7a869a] whitespace-pre max-h-10 overflow-hidden">
                       {review.snippet.slice(0, 120)}{review.snippet.length > 120 ? '...' : ''}
                     </pre>
                   </div>
                 </div>
                 <div className="px-3 pb-2.5">
-                  <span className="text-[8px] text-[#45c4b0] uppercase tracking-wider block mb-1">Business Logic</span>
-                  <div className="text-[10px] text-[#dbe4f0] leading-relaxed whitespace-pre-wrap max-h-24 overflow-y-auto">
-                    {renderSummaryWithRefs(review.summary, (start, end) =>
-                      navigateToLines(review.filePath, start, end)
-                    )}
-                  </div>
+                  <span className="text-[8px] text-[#45c4b0] uppercase tracking-wider block mb-1">
+                    {review.id in regenerating ? 'Regenerating…' : 'Business Logic'}
+                  </span>
+                  {review.id in regenerating ? (
+                    regenerating[review.id] ? (
+                      <StreamingText text={regenerating[review.id]} className="text-[10px] text-[#c9d4e3] leading-relaxed max-h-24" />
+                    ) : (
+                      <div className="text-[10px] text-[#5b6577] flex items-center gap-2">
+                        <span className="w-3 h-3 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin" />
+                        Analyzing…
+                      </div>
+                    )
+                  ) : (
+                    <div className="text-[10px] text-[#dbe4f0] leading-relaxed break-words max-h-24 overflow-y-auto">
+                      {renderReviewMarkdown(review.summary, (t, k) => (
+                        <span key={k}>
+                          {renderSummaryWithRefs(t, (start, end) => goToLines(review.filePath, start, end), refContextFor(review.filePath))}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             ))}
@@ -1470,14 +2168,10 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         {/* Bottom hint bar */}
         <div className="border-t border-[#1e2736] bg-[#0c1018] px-3 py-2">
           <p className="text-[10.5px] text-[#5b6577]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-            {saving
-              ? 'Saving edited code...'
-              : editMode
+            {editMode
               ? hasUnsavedChanges
-                ? 'You have unsaved changes — click Save or Discard'
+                ? 'You have unapplied changes — click Apply edits (this session only) or Discard'
                 : 'Editing — make changes to the code above'
-              : loading
-              ? 'Analyzing selected code...'
               : 'Highlight any section of code, then click "Review" to get a business logic summary'}
           </p>
         </div>
@@ -1485,8 +2179,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
 
       {/* Right Panel — conditional: BRD cross-ref or Reviews */}
       {rightPanelMode === 'brd' ? (
-        // BRD Cross-Reference Panel
-        brdLoading ? (
+        // BRD Cross-Reference Panel (sections are shown as they arrive)
+        brdLoading && !brdData ? (
           <div className="w-[360px] border-l border-[#1e2736] bg-[#0c1018] flex flex-col">
             <div className="flex items-center justify-between px-3 py-2.5 border-b border-[#1e2736]">
               <span
@@ -1531,35 +2225,61 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
               </button>
             </div>
             <div className="flex-1 flex items-center justify-center px-4">
-              <div className="bg-[#ef444420] border border-[#ef4444] rounded-lg p-4 max-w-sm">
-                <p className="text-[11px] text-[#ef4444] font-semibold mb-1">BRD Generation Failed</p>
-                <p className="text-[10px] text-[#ef9a9a] leading-relaxed">{brdError}</p>
+              <div className="max-w-sm w-full">
+                <ErrorNotice
+                  title="BRD Generation Failed"
+                  message={brdError}
+                  compact
+                  onRetry={brdErrorRetryable && brdFilePath ? () => generateBrd(brdFilePath) : undefined}
+                />
               </div>
             </div>
           </div>
         ) : brdData ? (
           <div className="w-[360px] border-l border-[#1e2736] bg-[#0c1018] flex flex-col min-h-0 overflow-hidden">
+            {brdLoading ? (
+              <div className="px-3 py-1.5 border-b border-[#1e2736] bg-[#58b0ff08] flex items-center gap-2" role="status">
+                <div className="w-3 h-3 border-2 border-[#58b0ff] border-t-transparent rounded-full animate-spin shrink-0" />
+                <span className="text-[9px] text-[#9fb0c6]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                  Generating BRD · {brdProgress ? `${brdProgress.completed} of ${brdProgress.total}` : '0'} sections done
+                </span>
+              </div>
+            ) : (
             <div className={`px-3 py-1 border-b border-[#1e2736] flex items-center gap-2 ${
-              brdCached ? 'bg-[#45c4b010]' : 'bg-[#58b0ff08]'
+              brdFromEdits ? 'bg-[#d2992210]' : brdCached ? 'bg-[#45c4b010]' : 'bg-[#58b0ff08]'
             }`}>
               <span
                 className={`text-[9px] px-1.5 py-0.5 rounded ${
-                  brdCached
+                  brdFromEdits
+                    ? 'text-[#d29922] bg-[#d2992218]'
+                    : brdCached
                     ? 'text-[#45c4b0] bg-[#45c4b018]'
                     : 'text-[#58b0ff] bg-[#58b0ff18]'
                 }`}
                 style={{ fontFamily: "'IBM Plex Mono', monospace" }}
               >
-                {brdCached ? 'Cached' : 'Fresh'}
+                {brdFromEdits ? 'Your edits' : brdCached ? 'Cached' : 'Fresh'}
               </span>
               <span
                 className="text-[9px] text-[#5b6577]"
                 style={{ fontFamily: "'IBM Plex Mono', monospace" }}
               >
-                {brdCached ? 'Served from cache — code unchanged' : 'Newly generated from source'}
+                {brdFromEdits
+                  ? 'Built from your edits — not on GitHub'
+                  : brdCached ? 'Served from cache — code unchanged' : 'Newly generated from source'}
               </span>
             </div>
-            {brdGeneratedAt && (
+            )}
+            {brdFailedSections.length > 0 && (
+              <div className="px-3 py-1.5 bg-[#d2992210] border-b border-[#d2992230]">
+                <p className="text-[9px] text-[#d29922] leading-relaxed" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                  {brdFailedSections.length === 1 ? 'Section' : 'Sections'} not generated:{' '}
+                  {brdFailedSections.map(k => BRD_SECTION_LABELS[k] ?? k).join(', ')}.
+                  {!brdLoading && ' This BRD was not cached — close and reopen it to try again.'}
+                </p>
+              </div>
+            )}
+            {brdGeneratedAt && !brdLoading && (
               <div className="px-3 py-1 border-b border-[#1e2736]">
                 <span
                   className="text-[9px] text-[#5b6577]"
@@ -1570,7 +2290,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 </span>
               </div>
             )}
-            {brdUpdateAvailable && brdLatestCommitInfo && (
+            {brdUpdateAvailable && brdLatestCommitInfo && !brdLoading && (
               <div className="px-3 py-2 bg-[#d2992210] border-b border-[#d2992230]">
                 <div className="flex items-start gap-2">
                   <span className="text-[11px] leading-none mt-0.5" style={{ color: '#d29922' }}>&#9888;</span>
@@ -1579,25 +2299,42 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                       className="text-[10px] text-[#d29922] font-semibold"
                       style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                     >
-                      Newer commits found on GitHub
+                      This program changed on GitHub since the BRD was generated
                     </p>
                     <p
                       className="text-[9px] text-[#5b6577] mt-0.5"
                       style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                     >
                       BRD generated: {brdGeneratedAt ? new Date(brdGeneratedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ', ' + new Date(brdGeneratedAt).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : 'unknown'}
-                      {'  ·  Latest commit: '}
+                      {'  ·  Program changed: '}
                       {brdLatestCommitInfo.date ? new Date(brdLatestCommitInfo.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : 'unknown'}
                     </p>
                     <button
                       onClick={handleFetchAndRegenerate}
-                      className="mt-1.5 text-[9px] text-[#d29922] hover:text-[#e6b84d] border border-[#d2992240] hover:border-[#d2992260] px-2 py-0.5 rounded transition-colors"
+                      disabled={brdFetching}
+                      className="mt-1.5 inline-flex items-center gap-1.5 text-[9px] text-[#d29922] hover:text-[#e6b84d] border border-[#d2992240] hover:border-[#d2992260] px-2 py-0.5 rounded transition-colors disabled:opacity-70 disabled:cursor-wait"
                       style={{ fontFamily: "'IBM Plex Mono', monospace" }}
                     >
-                      Fetch &amp; Regenerate
+                      {brdFetching && (
+                        <span className="inline-block w-2.5 h-2.5 border border-[#d29922] border-t-transparent rounded-full animate-spin" />
+                      )}
+                      {brdFetching ? 'Fetching latest code from GitHub...' : 'Fetch & Regenerate'}
                     </button>
                   </div>
                 </div>
+              </div>
+            )}
+            {brdFetchMessage && !brdLoading && (
+              <div
+                className={`px-3 py-1.5 border-b ${brdFetchMessage.kind === 'error' ? 'bg-[#ef444410] border-[#ef444430]' : 'bg-[#45c4b010] border-[#45c4b030]'}`}
+                role={brdFetchMessage.kind === 'error' ? 'alert' : 'status'}
+              >
+                <p
+                  className={`text-[9px] leading-relaxed ${brdFetchMessage.kind === 'error' ? 'text-[#ef9a9a]' : 'text-[#45c4b0]'}`}
+                  style={{ fontFamily: "'IBM Plex Mono', monospace" }}
+                >
+                  {brdFetchMessage.kind === 'error' ? `Fetch & Regenerate failed: ${brdFetchMessage.text}` : brdFetchMessage.text}
+                </p>
               </div>
             )}
             <BrdCrossRefPanel
@@ -1652,7 +2389,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                       r.snippet,
                       ``,
                       `--- Business Logic ---`,
-                      r.summary,
+                      reviewMarkdownToPlainText(r.summary),
                       ``,
                       `${'='.repeat(60)}`,
                       ``,
@@ -1690,25 +2427,30 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 <div className="flex items-center gap-2 mb-2">
                   <div className="w-3 h-3 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin" />
                   <span className="text-[11px] text-[#7a869a]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                    Analyzing...
+                    {streamingText ? 'Writing review...' : 'Analyzing...'}
                   </span>
                 </div>
-                <div className="bg-[#111823] border border-[#232c3c] rounded-md p-2 mb-2">
-                  <pre className="text-[10px] text-[#5b6577] whitespace-pre-wrap break-all max-h-16 overflow-hidden" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                    {selectedText.slice(0, 200)}{selectedText.length > 200 ? '...' : ''}
-                  </pre>
-                </div>
+                {streamingText ? (
+                  <StreamingText text={streamingText} className="text-[12px] text-[#c9d4e3] leading-relaxed max-h-80" />
+                ) : (
+                  <div className="bg-[#111823] border border-[#232c3c] rounded-md p-2 mb-2">
+                    <pre className="text-[10px] text-[#5b6577] whitespace-pre max-h-16 overflow-hidden" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                      {selectedText.slice(0, 200)}{selectedText.length > 200 ? '...' : ''}
+                    </pre>
+                  </div>
+                )}
               </div>
             )}
 
             {/* Error state */}
             {error && (
               <div className="px-3 py-3 border-b border-[#1e2736]">
-                <div className="bg-[#ef444420] border border-[#ef4444] rounded-md p-2.5">
-                  <span className="text-[11px] text-[#ef4444]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
-                    {error}
-                  </span>
-                </div>
+                <ErrorNotice
+                  message={error}
+                  onRetry={canRetry ? handleRetry : undefined}
+                  retryDisabled={loading && failure?.action.kind === 'review'}
+                  onDismiss={dismissError}
+                />
               </div>
             )}
 
@@ -1719,7 +2461,10 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 review={review}
                 defaultExpanded={review.id === expandedReviewId}
                 onRegenerate={handleRegenerate}
-                onHighlightLines={(start, end) => navigateToLines(review.filePath, start, end)}
+                regenerating={review.id in regenerating}
+                liveText={regenerating[review.id] ?? ''}
+                onHighlightLines={(start, end) => goToLines(review.filePath, start, end)}
+                refContext={refContextFor(review.filePath)}
               />
             ))}
 
@@ -1747,7 +2492,21 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         error={brdError}
         data={brdData}
         filePath={brdFilePath}
+        info={brdExportInfo}
       />
+
+      {pendingLeave && (
+        <UnsavedEditsDialog
+          unsaved={pendingLeave.unsaved}
+          leaveLabel={pendingLeave.label}
+          onStay={stayOnPage}
+          onLeave={() => {
+            const { leave } = pendingLeave;
+            setPendingLeave(null);
+            leave();
+          }}
+        />
+      )}
     </div>
   );
 }

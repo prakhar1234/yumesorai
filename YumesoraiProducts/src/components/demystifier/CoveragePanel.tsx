@@ -52,6 +52,38 @@ export function CoveragePanel({ data, onClose }: CoveragePanelProps) {
         </div>
       </div>
 
+      {/* Repository-level file counts */}
+      {typeof data.repo_total_files === 'number' && (
+        <div className="px-3 py-2.5 border-b border-[#1e2736]">
+          <div className="text-[9px] text-[#5b6577] tracking-[0.08em] uppercase mb-1">
+            Repository
+          </div>
+          <div className="text-[10px] text-[#9fb0c6]">
+            {data.total_files} of {data.repo_total_files} files scanned
+          </div>
+          {data.excluded_by_reason && Object.keys(data.excluded_by_reason).length > 0 && (
+            <div className="mt-1 flex flex-col gap-0.5">
+              {Object.entries(data.excluded_by_reason).map(([reason, count]) => (
+                <div key={reason} className="flex items-center justify-between text-[9px] text-[#5b6577]">
+                  <span className="truncate pr-2">{reason}</span>
+                  <span>{count}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* LLM input budget */}
+      {data.llm_input?.partial && (
+        <div className="px-3 py-2 border-b border-[#1e2736] bg-[#d2992210]">
+          <div className="text-[9px] text-[#d29922] leading-relaxed">
+            AI analysed {data.llm_input.files_sent} of {data.llm_input.files_total} files (prompt size limit).
+            {data.llm_input.analysis_mode === 'llm+static' && ' Static analysis covers all files.'}
+          </div>
+        </div>
+      )}
+
       {/* Per-type breakdown */}
       {Object.keys(data.by_type).length > 0 && (
         <div className="px-3 py-2.5 border-b border-[#1e2736]">

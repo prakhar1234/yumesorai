@@ -15,9 +15,13 @@ logger = logging.getLogger(__name__)
 
 # ── Regex patterns for COBOL statement extraction ─────────────────────
 
+# Program / copybook names must contain a letter (COBOL requires one), so a
+# sequence number (e.g. "002600") is never mistaken for a name.
+_NAME = r"[A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]*"
+
 # PROGRAM-ID. <name>.
 RE_PROGRAM_ID = re.compile(
-    r"PROGRAM-ID\.\s+([A-Za-z0-9_-]+)", re.IGNORECASE
+    r"PROGRAM-ID\.\s+(" + _NAME + r")", re.IGNORECASE
 )
 
 # CALL "PROGNAME" / CALL 'PROGNAME'
@@ -26,8 +30,9 @@ RE_CALL = re.compile(
 )
 
 # COPY MEMBERNAME.  /  COPY "MEMBERNAME".
+# COPY must be a standalone word: in "REQUEST-MSG-COPY" it is part of a data name.
 RE_COPY = re.compile(
-    r"\bCOPY\s+['\"]?([A-Za-z0-9_-]+)['\"]?", re.IGNORECASE
+    r"(?<![A-Za-z0-9_-])COPY\s+['\"]?(" + _NAME + r")['\"]?", re.IGNORECASE
 )
 
 # PERFORM paragraphname  (must not be a number-only label)
@@ -98,12 +103,25 @@ DOMAIN_COLORS = [
 ]
 
 
+# Numeric content of the fixed-format identification area (columns 73-80).
+_SEQ_ID_AREA = re.compile(r"\d{1,8}\s*")
+
+
 def _strip_cobol_comments(source: str) -> str:
-    """Remove COBOL comment lines (col 7 = '*' or '/') and blank lines."""
+    """Remove COBOL comment lines (col 7 = '*' or '/') and sequence numbers.
+
+    Fixed-format COBOL may carry sequence numbers in columns 1-6 and 73-80.
+    They are blanked only when purely numeric, so free-format code and lines
+    without sequence numbers are left untouched.
+    """
     lines = []
     for line in source.split("\n"):
         if len(line) >= 7 and line[6] in ("*", "/"):
             continue
+        if len(line) >= 6 and line[:6].isdigit():
+            line = "      " + line[6:]
+        if len(line) > 72 and _SEQ_ID_AREA.fullmatch(line[72:]):
+            line = line[:72]
         lines.append(line)
     return "\n".join(lines)
 
@@ -257,6 +275,9 @@ def build_graph_from_sources(sources: list[dict], repo_url: str) -> dict:
 
         domain = _guess_domain(prog_id, clean)
         add_node(file_id, prog_id, ftype, domain, loc, clean)
+        # Record the source file so the UI can show this node's exact file
+        # (several files can share a stem, e.g. COSGN00.bms and COSGN00.CPY).
+        nodes[file_id]["path"] = path
         # Ensure source_map is populated even if add_node merged into existing
         source_map[file_id] = clean
         # Track filename stem -> node ID (for reconciliation when PROGRAM-ID != filename)

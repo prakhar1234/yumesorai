@@ -2,6 +2,7 @@
 
 import { useEffect, useCallback, useState } from 'react';
 import { jsPDF } from 'jspdf';
+import { highlightLines, splitLines } from './cobolHighlight';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -23,12 +24,62 @@ interface BrdModalProps {
   error: string | null;
   data: BrdData | null;
   filePath: string;
+  /** Where the BRD came from, written into the exports. */
+  info?: BrdExportInfo;
+}
+
+/** Facts about a BRD that exports state, so readers of the file see what the panel shows. */
+export interface BrdExportInfo {
+  /** When the BRD was generated (ISO time); empty if not recorded. */
+  generatedAt: string;
+  /** Built from code edited in this session, not GitHub's code. */
+  fromEdits: boolean;
+  /** The program changed on GitHub after the BRD was generated; the change's ISO date if known. */
+  changedOnGitHub: { date: string } | null;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** "23 Oct 2026, 17:07 UTC" (UTC, so the moment reads the same for anyone). Empty for a missing/invalid time. */
+export function formatUtcTime(iso: string, withTime = true): string {
+  const d = iso ? new Date(iso) : null;
+  if (!d || Number.isNaN(d.getTime())) return '';
+  const date = `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+  if (!withTime) return date;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date}, ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
+/** The metadata lines exports add after "Source File" (label, text, is it a warning). */
+export function brdExportNotes(info: BrdExportInfo | undefined): { label: string; text: string; warning?: boolean }[] {
+  const notes: { label: string; text: string; warning?: boolean }[] = [
+    { label: 'Generated', text: formatUtcTime(info?.generatedAt ?? '') || 'not recorded' },
+  ];
+  if (info?.fromEdits) {
+    notes.push({ label: 'Source', text: 'Your edits (not on GitHub)', warning: true });
+  }
+  if (info?.changedOnGitHub) {
+    const changed = formatUtcTime(info.changedOnGitHub.date, false);
+    notes.push({
+      label: 'Note',
+      text: `This program changed on GitHub since this BRD was generated${changed ? ` (changed ${changed})` : ''}.`,
+      warning: true,
+    });
+  }
+  return notes;
 }
 
 export interface CodeReference {
   paragraph: string;
   lines: string;
   snippet: string;
+  /** false when the server could not find the snippet in the source, so `lines` is the model's estimate. */
+  verified?: boolean;
+}
+
+/** "lines 129-136", marked when the location could not be verified against the source. */
+export function linesLabel(cr: Pick<CodeReference, 'lines' | 'verified'>): string {
+  return cr.verified === false ? `lines ~${cr.lines} (approximate, not verified)` : `lines ${cr.lines}`;
 }
 
 export interface TraceableItemData {
@@ -51,37 +102,6 @@ export const SECTION_LABELS: Record<string, string> = {
 
 export function formatSectionKey(key: string): string {
   return SECTION_LABELS[key] || key.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-}
-
-// ---------------------------------------------------------------------------
-// COBOL syntax highlighting (local copy — same logic as ReviewWorkspace)
-// ---------------------------------------------------------------------------
-function highlightCobolLine(line: string): JSX.Element {
-  const trimmed = line.trimStart();
-
-  if (line.length >= 7 && line[6] === '*') {
-    return <span style={{ color: '#57634f' }}>{line}</span>;
-  }
-  if (trimmed.startsWith('//')) {
-    return <span style={{ color: '#c9a56a' }}>{line}</span>;
-  }
-  if (trimmed.includes('EXEC SQL') || trimmed.includes('END-EXEC') ||
-      trimmed.includes('INSERT INTO') || trimmed.includes('UPDATE ') ||
-      trimmed.includes('SELECT ') || trimmed.includes('DELETE ') ||
-      trimmed.includes('VALUES') || trimmed.includes('WHERE ') ||
-      trimmed.includes('SET ') || trimmed.includes('INTO :') ||
-      trimmed.includes('FROM ')) {
-    return <span style={{ color: '#58b0ff' }}>{line}</span>;
-  }
-  if (trimmed.includes('ANBX') || trimmed.includes("CALL 'ANBX")) {
-    return <span style={{ color: '#d29922' }}>{line}</span>;
-  }
-  if (trimmed.includes('DIVISION') || trimmed.includes('SECTION') ||
-      trimmed.startsWith('COPY ') || trimmed.includes('PROGRAM-ID') ||
-      trimmed.includes('EXEC CICS')) {
-    return <span style={{ color: '#7de0cf' }}>{line}</span>;
-  }
-  return <span style={{ color: '#9fb0c6' }}>{line}</span>;
 }
 
 // ---------------------------------------------------------------------------
@@ -143,8 +163,11 @@ function CodeTraceBlock({ codeRef }: { codeRef: CodeReference }) {
           {codeRef.paragraph}
         </span>
         {codeRef.lines && (
-          <span className="text-[9px] text-[#5b6577]">
-            lines {codeRef.lines}
+          <span
+            className="text-[9px] text-[#5b6577]"
+            title={codeRef.verified === false ? 'This location could not be verified against the source; it may be approximate.' : undefined}
+          >
+            {linesLabel(codeRef)}
           </span>
         )}
       </div>
@@ -152,8 +175,8 @@ function CodeTraceBlock({ codeRef }: { codeRef: CodeReference }) {
         className="bg-[#080c12] border border-[#1e2736] rounded p-3 overflow-x-auto text-[11px] leading-[1.6]"
         style={{ fontFamily: "'IBM Plex Mono', monospace" }}
       >
-        {codeRef.snippet.split('\n').map((line, i) => (
-          <div key={i}>{highlightCobolLine(line)}</div>
+        {highlightLines(splitLines(codeRef.snippet), 'cobol').map((line, i) => (
+          <div key={i}>{line}</div>
         ))}
       </pre>
     </div>
@@ -175,7 +198,7 @@ function renderValue(value: unknown): JSX.Element {
   // Traceable items array (new structured format)
   if (isTraceableArray(value)) {
     return (
-      <ul className="list-disc list-inside space-y-2">
+      <ul className="list-disc pl-5 space-y-2">
         {value.map((item, i) => (
           <TraceableItem key={i} item={item} index={i} />
         ))}
@@ -186,15 +209,15 @@ function renderValue(value: unknown): JSX.Element {
   // Plain array (backward compatibility)
   if (Array.isArray(value)) {
     return (
-      <ul className="list-disc list-inside space-y-1">
+      <ul className="list-disc pl-5 space-y-1">
         {value.map((item, i) => (
-          <li key={i} className="text-[12px] text-[#dbe4f0] leading-relaxed">
-            {typeof item === 'string'
-              ? item
-              : isTraceableItem(item)
-                ? <TraceableItem item={item} index={i} />
-                : JSON.stringify(item)}
-          </li>
+          isTraceableItem(item)
+            ? <TraceableItem key={i} item={item} index={i} />
+            : (
+              <li key={i} className="text-[12px] text-[#dbe4f0] leading-relaxed">
+                {typeof item === 'string' ? item : JSON.stringify(item)}
+              </li>
+            )
         ))}
       </ul>
     );
@@ -231,14 +254,16 @@ function renderValue(value: unknown): JSX.Element {
 // ---------------------------------------------------------------------------
 // Convert BRD data to Markdown for download
 // ---------------------------------------------------------------------------
-function brdToMarkdown(data: BrdData, filePath: string): string {
+function brdToMarkdown(data: BrdData, filePath: string, info?: BrdExportInfo): string {
   const lines: string[] = [];
   lines.push(`# Business Requirements Document`);
   lines.push('');
   lines.push(`**Program ID:** ${data.program_id}`);
   lines.push(`**Program Name:** ${data.program_name}`);
   lines.push(`**Source File:** ${filePath}`);
-  lines.push(`**Generated:** ${new Date().toISOString().split('T')[0]}`);
+  for (const note of brdExportNotes(info)) {
+    lines.push(`**${note.label}:** ${note.text}`);
+  }
   lines.push('');
   lines.push('---');
   lines.push('');
@@ -266,7 +291,7 @@ function renderValueToMarkdown(value: unknown, lines: string[], depth: number): 
       lines.push(`- ${item.statement}`);
       if (item.code_references && item.code_references.length > 0) {
         for (const cr of item.code_references) {
-          lines.push(`  - **${cr.paragraph}** (lines ${cr.lines})`);
+          lines.push(`  - **${cr.paragraph}** (${linesLabel(cr)})`);
           if (cr.snippet) {
             lines.push('    ```cobol');
             for (const sl of cr.snippet.split('\n')) {
@@ -289,7 +314,7 @@ function renderValueToMarkdown(value: unknown, lines: string[], depth: number): 
         lines.push(`- ${item.statement}`);
         if (item.code_references && item.code_references.length > 0) {
           for (const cr of item.code_references) {
-            lines.push(`  - **${cr.paragraph}** (lines ${cr.lines})`);
+            lines.push(`  - **${cr.paragraph}** (${linesLabel(cr)})`);
             if (cr.snippet) {
               lines.push('    ```cobol');
               for (const sl of cr.snippet.split('\n')) {
@@ -386,7 +411,7 @@ function renderValueToPdf(
           doc.setFont('helvetica', 'italic');
           doc.setFontSize(8);
           doc.setTextColor(100, 100, 100);
-          doc.text(`${cr.paragraph} (lines ${cr.lines})`, x + 6, y);
+          doc.text(`${cr.paragraph} (${linesLabel(cr)})`, x + 6, y);
           y += PDF_CODE_LINE_HEIGHT + 1;
           if (cr.snippet) {
             const snippetLines = cr.snippet.split('\n');
@@ -464,7 +489,7 @@ function renderValueToPdf(
   return y;
 }
 
-function brdToPdf(data: BrdData, filePath: string): void {
+function brdToPdf(data: BrdData, filePath: string, info?: BrdExportInfo): void {
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
   let y = PDF_MARGIN_TOP;
 
@@ -485,8 +510,17 @@ function brdToPdf(data: BrdData, filePath: string): void {
   y += PDF_LINE_HEIGHT;
   doc.text(`Source File: ${filePath}`, PDF_MARGIN_LEFT, y);
   y += PDF_LINE_HEIGHT;
-  doc.text(`Generated: ${new Date().toISOString().split('T')[0]}`, PDF_MARGIN_LEFT, y);
-  y += 10;
+  for (const note of brdExportNotes(info)) {
+    if (note.warning) doc.setTextColor(160, 100, 0);
+    else doc.setTextColor(80, 80, 80);
+    const noteLines = doc.splitTextToSize(`${note.label}: ${note.text}`, PDF_PAGE_WIDTH - PDF_MARGIN_LEFT - PDF_MARGIN_RIGHT);
+    for (const line of noteLines) {
+      doc.text(line, PDF_MARGIN_LEFT, y);
+      y += PDF_LINE_HEIGHT;
+    }
+  }
+  doc.setTextColor(80, 80, 80);
+  y += 10 - PDF_LINE_HEIGHT;
 
   // Horizontal rule
   doc.setDrawColor(180, 180, 180);
@@ -510,7 +544,7 @@ function brdToPdf(data: BrdData, filePath: string): void {
   doc.save(`BRD_${data.program_id}.pdf`);
 }
 
-export function BrdModal({ open, onClose, loading, error, data, filePath }: BrdModalProps) {
+export function BrdModal({ open, onClose, loading, error, data, filePath, info }: BrdModalProps) {
   // Close on Escape key
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
@@ -528,7 +562,7 @@ export function BrdModal({ open, onClose, loading, error, data, filePath }: BrdM
 
   const handleDownload = useCallback(() => {
     if (!data) return;
-    const md = brdToMarkdown(data, filePath);
+    const md = brdToMarkdown(data, filePath, info);
     const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -538,12 +572,12 @@ export function BrdModal({ open, onClose, loading, error, data, filePath }: BrdM
     a.click();
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
-  }, [data, filePath]);
+  }, [data, filePath, info]);
 
   const handleDownloadPdf = useCallback(() => {
     if (!data) return;
-    brdToPdf(data, filePath);
-  }, [data, filePath]);
+    brdToPdf(data, filePath, info);
+  }, [data, filePath, info]);
 
   if (!open) return null;
 

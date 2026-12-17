@@ -12,9 +12,11 @@ Two things live here:
 """
 
 import logging
+import queue
 import threading
+import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Iterator, Optional
 
 import anthropic
 import httpx
@@ -65,47 +67,76 @@ class StreamResult:
     error: Optional[Exception]
 
 
-def stream_text(client, *, deadline_s: float, max_retries: Optional[int] = None,
-                **create_kwargs) -> StreamResult:
+def iter_stream_text(client, *, deadline_s: float, max_retries: Optional[int] = None,
+                     **create_kwargs) -> Iterator[tuple[str, object]]:
     """Run client.messages.stream(**create_kwargs) for at most deadline_s seconds.
 
-    The stream is read on a helper thread and this call waits on it with a
-    timeout, so the deadline holds even if the AI stalls between chunks or
-    the SDK is retrying. When the deadline passes, the helper thread leaves
-    the stream at its next event, which closes the connection and stops the
-    generation; its HTTP read timeout bounds how long it can linger. That
-    timeout is set past the deadline so the deadline always fires first.
+    Yields ("text", chunk) as text arrives, then one ("result", StreamResult).
+
+    The stream is read on a helper thread and this generator waits on it with
+    a timeout, so the deadline holds even if the AI stalls between chunks or
+    the SDK is retrying. When the deadline passes (or the caller stops
+    iterating), the helper thread leaves the stream at its next event, which
+    closes the connection and stops the generation; its HTTP read timeout
+    bounds how long it can linger. That timeout is set past the deadline so
+    the deadline always fires first.
     """
     options = {"timeout": httpx.Timeout(deadline_s + 15, connect=10.0)}
     if max_retries is not None:
         options["max_retries"] = max_retries
     client = client.with_options(**options)
 
-    chunks: list[str] = []
-    outcome: dict = {"stop_reason": None, "error": None}
-    finished = threading.Event()
+    q: queue.Queue = queue.Queue()
     cancelled = threading.Event()
 
     def run():
+        stop_reason, error = None, None
         try:
             with client.messages.stream(**create_kwargs) as stream:
                 for event in stream:
                     if cancelled.is_set():
                         return
                     if event.type == "text":
-                        chunks.append(event.text)
-                outcome["stop_reason"] = stream.current_message_snapshot.stop_reason
+                        q.put(("text", event.text))
+                stop_reason = stream.current_message_snapshot.stop_reason
         except Exception as e:  # reported to the caller via StreamResult.error
-            outcome["error"] = e
+            error = e
         finally:
-            finished.set()
+            q.put(("end", (stop_reason, error)))
 
     threading.Thread(target=run, name="business-review-ai", daemon=True).start()
 
-    if not finished.wait(deadline_s):
+    chunks: list[str] = []
+    deadline = time.monotonic() + deadline_s
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                yield "result", StreamResult("".join(chunks), None, True, None)
+                return
+            try:
+                kind, value = q.get(timeout=remaining)
+            except queue.Empty:
+                continue
+            if kind == "text":
+                chunks.append(value)
+                yield "text", value
+            else:
+                stop_reason, error = value
+                yield "result", StreamResult("".join(chunks), stop_reason, False, error)
+                return
+    finally:
         cancelled.set()
-        return StreamResult("".join(list(chunks)), None, True, None)
-    return StreamResult("".join(chunks), outcome["stop_reason"], False, outcome["error"])
+
+
+def stream_text(client, *, deadline_s: float, max_retries: Optional[int] = None,
+                **create_kwargs) -> StreamResult:
+    """Like iter_stream_text, but waits for the whole answer and returns it."""
+    for kind, value in iter_stream_text(client, deadline_s=deadline_s,
+                                        max_retries=max_retries, **create_kwargs):
+        if kind == "result":
+            return value
+    raise RuntimeError("stream ended without a result")  # pragma: no cover
 
 
 def describe_ai_error(e: Exception, *, too_large: str) -> tuple[str, int]:
