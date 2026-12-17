@@ -33,6 +33,8 @@ from typing import Generator
 
 from config import Config
 from services.code_runner import get_runner
+from services.transform_errors import RUNTIME_UNAVAILABLE, answer_error
+from services.user_errors import user_error
 
 logger = logging.getLogger(__name__)
 
@@ -223,6 +225,7 @@ def run_transform_loop(
     expected_output: str,
     file_path: str = "unknown",
     max_iterations: int = 5,
+    model_override: str | None = None,
 ) -> Generator[dict, None, None]:
     """Run the transform-build-test-fix agent loop.
 
@@ -241,13 +244,13 @@ def run_transform_loop(
 
     api_key = getattr(Config, "ANTHROPIC_API_KEY", "")
     if not api_key:
-        yield {"type": "error", "message": "ANTHROPIC_API_KEY is not configured"}
+        payload, _ = user_error(RuntimeError("ANTHROPIC_API_KEY is not configured"), "Verification loop")
+        yield _error_event(payload)
         return
 
     client = anthropic.Anthropic(api_key=api_key)
-    # Respect testing_mode from the request if present
-    from services.llm_provider import get_model_from_request
-    model_override = get_model_from_request()
+    # Testing mode is resolved by the route while the request is still active:
+    # this generator keeps running after the request context has closed.
     model = model_override or getattr(Config, "ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
     # Resolve runner
@@ -305,7 +308,23 @@ def run_transform_loop(
     keeper = _CacheKeeper(client, model, system_blocks)
     keeper.set_messages(messages)
     keeper.start()
+    work_dirs: list[str] = []
+    try:
+        yield from _iterate(client, model, system_blocks, messages, keeper, runner,
+                            lang_label, test_input, expected_output, max_iterations,
+                            work_dirs)
+    finally:
+        # Runs on every exit: normal end, an error, or the client disconnecting
+        # (the generator is closed), so the keep-alive never outlives the run.
+        keeper.stop()
+        runner.close()  # ends the sandbox
+        for work_dir in work_dirs:
+            _cleanup(work_dir)
 
+
+def _iterate(client, model, system_blocks, messages, keeper, runner, lang_label,
+             test_input, expected_output, max_iterations, work_dirs):
+    """The transform → build → run → compare iterations of run_transform_loop."""
     # ------------------------------------------------------------------
     # Iteration loop
     # ------------------------------------------------------------------
@@ -321,6 +340,7 @@ def run_transform_loop(
         yield {"type": "status", "iteration": iteration, "step": step,
                "message": f"{'Generating' if iteration == 1 else 'LLM fixing'} {lang_label} code..."}
 
+        stop_reason = None
         try:
             collected: list[str] = []
             with client.messages.stream(
@@ -331,6 +351,8 @@ def run_transform_loop(
             ) as stream:
                 for text in stream.text_stream:
                     collected.append(text)
+                get_final = getattr(stream, "get_final_message", None)
+                stop_reason = getattr(get_final(), "stop_reason", None) if get_final else None
             raw = "".join(collected).strip()
             keeper.record_call()
 
@@ -339,19 +361,19 @@ def run_transform_loop(
             notes: str = parsed.get("notes", "")
             if not modern_source:
                 keeper.stop()
-                yield {"type": "error", "iteration": iteration,
-                       "message": "LLM returned empty modern_source"}
+                payload, _ = answer_error(stop_reason, "loop answer had no modern_source", "Verification loop")
+                yield _error_event(payload, iteration)
                 return
 
         except json.JSONDecodeError as exc:
             keeper.stop()
-            yield {"type": "error", "iteration": iteration,
-                   "message": f"LLM returned invalid JSON: {exc}"}
+            payload, _ = answer_error(stop_reason, f"loop answer not valid JSON: {exc}", "Verification loop")
+            yield _error_event(payload, iteration)
             return
         except Exception as exc:
             keeper.stop()
-            yield {"type": "error", "iteration": iteration,
-                   "message": f"LLM call failed: {exc}"}
+            payload, _ = user_error(exc, "Verification loop")
+            yield _error_event(payload, iteration)
             return
 
         yield {"type": "status", "iteration": iteration, "step": "generated",
@@ -362,10 +384,20 @@ def run_transform_loop(
                "message": f"Building {lang_label} code..."}
 
         work_dir = tempfile.mkdtemp(prefix=f"xform_loop_{iteration}_")
+        work_dirs.append(work_dir)
         try:
             build = runner.build(modern_source, work_dir)
         except Exception as exc:
             build = _make_build_failed(str(exc))
+
+        if getattr(build, "environment_missing", False):
+            # The build tool itself is missing on this server: asking the AI to
+            # "fix" the code cannot help, so stop without further AI calls.
+            yield {"type": "status", "iteration": iteration, "step": "build_failed",
+                   "message": RUNTIME_UNAVAILABLE["error"]}
+            yield _final(False, iteration, "runtime_unavailable", modern_source,
+                         error=RUNTIME_UNAVAILABLE["error"])
+            return
 
         if not build.success:
             yield {"type": "status", "iteration": iteration, "step": "build_failed",
@@ -465,6 +497,15 @@ def _append_fix(messages: list[dict], assistant_raw: str, fix_text: str) -> list
         {"role": "assistant", "content": assistant_raw},
         {"role": "user", "content": fix_text},
     ]
+
+
+def _error_event(payload: dict, iteration: int | None = None) -> dict:
+    """An error event with a short, safe message (details are in the server log)."""
+    event = {"type": "error", "message": payload["error"], "code": payload.get("code"),
+             "retryable": payload.get("retryable", False), "ref": payload.get("ref", "")}
+    if iteration is not None:
+        event["iteration"] = iteration
+    return event
 
 
 def _final(success: bool, iterations: int, reason: str,

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <!-- Built under the same standard and gates as the code Transformer generates -->
+    <parent>
+        <groupId>com.yumesorai.standard</groupId>
+        <artifactId>yumesorai-java-parent</artifactId>
+        <version>1.0.0</version>
+        <relativePath>../java_standard/parent/pom.xml</relativePath>
+    </parent>
+
+    <groupId>com.yumesorai</groupId>
+    <artifactId>cobol-runtime</artifactId>
+    <version>1.0.0</version>
+    <name>Yumesorai COBOL runtime</name>
+    <description>COBOL data semantics for translated Java: zoned, packed, binary and floating-point
+        codecs, EBCDIC, MOVE rules and PICTURE editing. No dependencies outside the JDK.</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <!-- The standard's rule files: generated projects keep them in yumesorai-java-parent/,
+                 this library uses the platform's copy -->
+            <plugin>
+                <groupId>com.github.spotbugs</groupId>
+                <artifactId>spotbugs-maven-plugin</artifactId>
+                <configuration>
+                    <excludeFilterFile>${project.basedir}/../java_standard/parent/spotbugs-exclude.xml</excludeFilterFile>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-pmd-plugin</artifactId>
+                <configuration>
+                    <rulesets>
+                        <ruleset>${project.basedir}/../java_standard/parent/pmd-ruleset.xml</ruleset>
+                    </rulesets>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>

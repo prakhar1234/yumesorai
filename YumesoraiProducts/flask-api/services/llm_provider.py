@@ -59,5 +59,5 @@ def get_model_from_request():
 
     data = request.get_json(silent=True)
     if data and data.get("testing_mode"):
-        return getattr(Config, "ANTHROPIC_TESTING_MODEL", "claude-haiku-4-5-20241022")
+        return getattr(Config, "ANTHROPIC_TESTING_MODEL", "claude-haiku-4-5")
     return None

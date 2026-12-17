@@ -154,6 +154,81 @@ interface ProgramTransformResult {
   loopRunning: boolean;
   loopEvents: LoopEvent[];
   loopResult: LoopEvent | null;
+  /** Outcome of the transform request for this program */
+  status: 'done' | 'cached' | 'failed' | 'cancelled';
+  /** Short, safe message when the status is failed or cancelled */
+  error?: string;
+  /** Standards check of the delivered project (Java), run in the sandbox */
+  verify?: VerifyState;
+  /** AI fix loop for the failing checks (Java) */
+  fix?: FixState;
+}
+
+interface FixChange {
+  path: string;
+  reason: string;
+  review: boolean;
+  changes_test_expectation: boolean;
+  cobol_evidence: string;
+  round: number;
+}
+
+interface FixResult {
+  status: 'passed' | 'failed' | 'error';
+  stop: string;
+  rounds: { round: number; applied: number; rejected: number; summary?: string }[];
+  ai_calls: number;
+  usage: { input: number; output: number; cost: number | null };
+  best_round: number;
+  source: string | null;
+  report: VerifyReport;
+  changes: FixChange[];
+  seconds: number;
+  cached?: boolean;
+}
+
+interface FixState {
+  running: boolean;
+  step: string;
+  result: FixResult | null;
+  error: string | null;
+}
+
+interface VerifyFinding {
+  file: string;
+  line: number | null;
+  rule: string;
+  message: string;
+}
+
+interface VerifyGate {
+  id: string;
+  label: string;
+  status: 'passed' | 'failed' | 'not_run';
+  count: number;
+  findings: VerifyFinding[];
+  run?: number;
+  advisory?: number;
+  components?: number | null;
+}
+
+interface VerifyReport {
+  status: 'passed' | 'failed' | 'error';
+  gates: VerifyGate[];
+  coverage_line_pct: number | null;
+  formatting: { applied: boolean; files_changed: number; error: string | null };
+  formatted_source: string | null;
+  timing_s: { sandbox_start: number; build: number; total: number };
+  cached?: boolean;
+}
+
+interface VerifyState {
+  running: boolean;
+  step: string;
+  report: VerifyReport | null;
+  error: string | null;
+  /** The code that was checked (to show when the editor has changed since) */
+  source: string;
 }
 
 const mono = { fontFamily: "'IBM Plex Mono', monospace" };
@@ -242,58 +317,64 @@ function highlightCobolLine(line: string): JSX.Element {
   return <span style={{ color: '#9fb0c6' }}>{line}</span>;
 }
 
-/* ---------- Transform cache (localStorage) ---------- */
+/* ---------- Old browser cache clean-up ---------- */
 
-interface CachedTransformOutput {
-  commitSha: string;
-  cobolSource: string;
-  modernSource: string;
-  fileTree: string[];
-  timestamp: number; // epoch ms when cached
-}
+/**
+ * Results are cached on the server (keyed on the code, database and model).
+ * Earlier versions also kept a copy of every result in localStorage; remove
+ * those copies so they can't be served stale or fill the browser's storage.
+ */
+const OLD_CACHE_PREFIX = 'xform_cache:';
 
-const CACHE_PREFIX = 'xform_cache:';
-
-function buildCacheKey(repoUrl: string, branch: string, filePath: string, targetLang: string, targetDb: string): string {
-  return `${CACHE_PREFIX}${repoUrl}::${branch}::${filePath}::${targetLang}::${targetDb}`;
-}
-
-function getCachedTransform(
-  repoUrl: string, branch: string, filePath: string, targetLang: string, targetDb: string, currentCommitSha: string,
-): CachedTransformOutput | null {
+function clearOldBrowserCache(): void {
   try {
-    const key = buildCacheKey(repoUrl, branch, filePath, targetLang, targetDb);
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const entry: CachedTransformOutput = JSON.parse(raw);
-    // Only return if the git commit SHA matches — stale cache is skipped
-    if (entry.commitSha === currentCommitSha) return entry;
-    // Commit changed — remove stale entry
-    localStorage.removeItem(key);
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(OLD_CACHE_PREFIX)) localStorage.removeItem(key);
+    }
   } catch {
-    // Corrupted entry
-  }
-  return null;
-}
-
-function setCachedTransform(
-  repoUrl: string, branch: string, filePath: string, targetLang: string, targetDb: string,
-  commitSha: string, cobolSource: string, modernSource: string, fileTree: string[],
-): void {
-  try {
-    const key = buildCacheKey(repoUrl, branch, filePath, targetLang, targetDb);
-    const entry: CachedTransformOutput = { commitSha, cobolSource, modernSource, fileTree, timestamp: Date.now() };
-    localStorage.setItem(key, JSON.stringify(entry));
-  } catch {
-    // Storage full or unavailable — non-fatal
+    // Storage unavailable — nothing to clear
   }
 }
 
 /* ---------- Helper: derive programs from sources ---------- */
 
-function deriveProgramList(sources: SourceFile[]): ProgramEntry[] {
-  return sources
-    .filter(s => s.type === 'program')
+/**
+ * Files are labelled "program" from their name or folder, so screen maps, data
+ * files and empty files can carry the label. Only real COBOL programs are
+ * transformed; the rest are listed with a reason and never sent to the AI.
+ * Same rules as flask-api/services/cobol_source_kind.py (which also refuses them).
+ */
+const SKIP_REASONS = {
+  empty: 'Empty file',
+  screen_map: 'Screen map (BMS), not a program',
+  not_cobol: 'Not a COBOL program (no IDENTIFICATION and PROCEDURE DIVISION)',
+} as const;
+
+function sourceKind(content: string): keyof typeof SKIP_REASONS | 'program' {
+  if (!content.trim()) return 'empty';
+  // Fixed-format COBOL comments: '*' or '/' in column 7
+  const code = content.split(/\r?\n/).filter(l => !(l.length > 6 && (l[6] === '*' || l[6] === '/'))).join('\n');
+  if (/\b(?:DFHMSD|DFHMDI|DFHMDF)\b/i.test(code)) return 'screen_map';
+  if (/\b(?:IDENTIFICATION|ID)\s+DIVISION\b/i.test(code) && /\bPROCEDURE\s+DIVISION\b/i.test(code)) return 'program';
+  return 'not_cobol';
+}
+
+interface SkippedFile {
+  name: string;
+  path: string;
+  reason: string;
+}
+
+function deriveProgramList(sources: SourceFile[]): { programs: ProgramEntry[]; skipped: SkippedFile[] } {
+  const candidates = sources.filter(s => s.type === 'program');
+  const skipped: SkippedFile[] = [];
+  const programs = candidates
+    .filter(s => {
+      const kind = sourceKind(s.content);
+      if (kind === 'program') return true;
+      skipped.push({ name: s.name, path: s.path, reason: SKIP_REASONS[kind] });
+      return false;
+    })
     .map(s => {
       const lines = s.content.split('\n');
       const loc = lines.length;
@@ -316,6 +397,33 @@ function deriveProgramList(sources: SourceFile[]): ProgramEntry[] {
       };
     })
     .sort((a, b) => b.loc - a.loc);
+  return { programs, skipped };
+}
+
+/** An empty result for a program that has no output (failed or cancelled). */
+function emptyResult(program: ProgramEntry, status: 'failed' | 'cancelled', error: string): ProgramTransformResult {
+  return {
+    cobolSource: program.content,
+    modernSource: '',
+    editedModernSource: '',
+    fileTree: [],
+    cached: false,
+    editIndicator: 'Original',
+    testInput: '',
+    expectedOutput: '',
+    loopRunning: false,
+    loopEvents: [],
+    loopResult: null,
+    status,
+    error,
+  };
+}
+
+/** Short, safe text for a failed transform request (no raw server details). */
+function transformFailureMessage(httpStatus: number): string {
+  if (httpStatus === 422) return 'Not transformed: this file is not a COBOL program.';
+  if (httpStatus === 504) return 'Transform failed: it took too long and was stopped.';
+  return `Transform failed (server error ${httpStatus}).`;
 }
 
 export function XformWorkspace({
@@ -328,7 +436,7 @@ export function XformWorkspace({
   onBack,
 }: XformWorkspaceProps) {
   const { testingMode } = useTestingMode();
-  const programs = deriveProgramList(sources);
+  const { programs, skipped } = useMemo(() => deriveProgramList(sources), [sources]);
 
   const [stage, setStage] = useState<Stage>('plan');
 
@@ -339,10 +447,15 @@ export function XformWorkspace({
   const [batchDone, setBatchDone] = useState(false);
   const [batchError, setBatchError] = useState<string | null>(null);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; current: string }>({ done: 0, total: 0, current: '' });
+  // Programs chosen on the Plan page (all real programs by default) and the ones in the last run
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set(programs.map(p => p.path)));
+  const [batchPaths, setBatchPaths] = useState<string[]>([]);
+  const [retryingPath, setRetryingPath] = useState<string | null>(null);
 
   // Refs
-  const editTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loopAbortRef = useRef<AbortController | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const retryAbortRef = useRef<AbortController | null>(null);
 
   // Parity stage state
   const [parityInputData, setParityInputData] = useState('');
@@ -360,6 +473,13 @@ export function XformWorkspace({
   // COBOL run state (used in Parity stage)
   const [cobolRunLoading, setCobolRunLoading] = useState(false);
   const [cobolRunError, setCobolRunError] = useState<string | null>(null);
+  // Why the open program can't run in the sandbox (CICS/DB2, subprogram): a note, not an error
+  const [cobolRunNote, setCobolRunNote] = useState<string | null>(null);
+  // A Run COBOL message belongs to the program it was about
+  useEffect(() => {
+    setCobolRunError(null);
+    setCobolRunNote(null);
+  }, [activeTab]);
 
   // Execution benchmark state (used in Performance stage)
   const [benchInput, setBenchInput] = useState('');
@@ -379,177 +499,160 @@ export function XformWorkspace({
 
   const langLabel = targetLang === 'java' ? 'Java' : targetLang === 'csharp' ? 'C#' : targetLang === 'python' ? 'Python' : 'Microservices';
 
-  /* ---------- Transform: fetch saved edits ---------- */
+  // Remove copies of results that earlier versions kept in this browser
+  useEffect(() => {
+    clearOldBrowserCache();
+  }, []);
 
-  const fetchSavedEdits = useCallback(async (program: ProgramEntry) => {
+  /* ---------- Batch Transform: call the transform API for all programs sequentially ---------- */
+  /*
+   * Results are cached on the server, keyed on the program's code, the target
+   * database and the AI model: an unchanged program is served from the cache
+   * (no AI call) and a changed one is regenerated.
+   */
+
+  /** Transform one program; never throws (failures and cancellation become a status). */
+  const transformProgram = useCallback(async (program: ProgramEntry, signal: AbortSignal): Promise<ProgramTransformResult> => {
     try {
-      const resp = await fetch('/api/demystifier/transform/get-edits', {
+      const resp = await fetch('/api/demystifier/transform', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          repo_url: repoUrl,
-          branch,
+          program_content: program.content,
           file_path: program.path,
+          repo_url: repoUrl,
+          commit_sha: commitSha,
+          branch,
           target_lang: targetLang,
+          target_db: targetDb,
+          ...(testingMode && { testing_mode: true }),
         }),
+        signal,
       });
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data.edits && data.edits.content) {
-          return data.edits.content as string;
-        }
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => null);
+        const message = err && err.code && typeof err.error === 'string' ? err.error : transformFailureMessage(resp.status);
+        return emptyResult(program, 'failed', message);
       }
-    } catch {
-      // Non-fatal
+
+      const data = await resp.json();
+      const modernSrc = data.modern_source || '';
+      const apiCached = data.cached ?? false;
+      return {
+        cobolSource: data.cobol_source || program.content,
+        modernSource: modernSrc,
+        editedModernSource: modernSrc,
+        fileTree: data.file_tree || [],
+        cached: apiCached,
+        editIndicator: apiCached ? 'Cached' : 'Original',
+        testInput: '',
+        expectedOutput: '',
+        loopRunning: false,
+        loopEvents: [],
+        loopResult: null,
+        status: apiCached ? 'cached' : 'done',
+      };
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') {
+        return emptyResult(program, 'cancelled', 'Cancelled before it finished.');
+      }
+      return emptyResult(program, 'failed', "Transform failed: couldn't reach the server.");
     }
-    return null;
-  }, [repoUrl, branch, targetLang]);
+  }, [repoUrl, commitSha, branch, targetLang, targetDb, testingMode]);
 
-  /* ---------- Batch Transform: call LLM API for all programs sequentially ---------- */
+  /* ---------- Batch Transform: the selected programs, one after another ---------- */
   /*
-   * Caching rule: before hitting the transform API, check localStorage for a
-   * cached output whose commitSha matches the current branch head.  If the SHA
-   * matches the cached entry is reused (the branch hasn't moved).  If the SHA
-   * differs (new commits on the branch) the stale entry is discarded and we
-   * re-transform via the API, then cache the fresh result.
+   * Results are cached on the server, keyed on the program's code, the target
+   * database and the AI model: an unchanged program is served from the cache
+   * (no AI call) and a changed one is regenerated. Cancel (or leaving the page)
+   * stops the batch: nothing more is sent.
    */
-
   const handleStartBatchTransform = useCallback(async () => {
+    const chosen = programs.filter(p => selectedPaths.has(p.path));
+    if (chosen.length === 0) return;
+
+    batchAbortRef.current?.abort();
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+
+    setBatchPaths(chosen.map(p => p.path));
     setStage('transform');
     setBatchTransforming(true);
     setBatchDone(false);
     setBatchError(null);
     setResults({});
 
-    for (let i = 0; i < programs.length; i++) {
-      const program = programs[i];
-      setBatchProgress({ done: i, total: programs.length, current: program.name });
-
-      const savedEdits = await fetchSavedEdits(program);
-
-      // --- Check frontend cache (commitSha match = branch unchanged) ---
-      const cached = getCachedTransform(repoUrl, branch, program.path, targetLang, targetDb, commitSha);
-
-      if (cached) {
-        // Cache hit — reuse without calling the API
-        const cobolSrc = cached.cobolSource;
-        const modernSrc = cached.modernSource;
-
-        let editedSrc: string;
-        let indicator: 'Original' | 'Cached' | 'Edited';
-        if (savedEdits) {
-          editedSrc = savedEdits;
-          indicator = 'Edited';
-        } else {
-          editedSrc = modernSrc;
-          indicator = 'Cached';
-        }
-
-        setResults(prev => ({
-          ...prev,
-          [program.path]: {
-            cobolSource: cobolSrc,
-            modernSource: modernSrc,
-            editedModernSource: editedSrc,
-            fileTree: cached.fileTree,
-            cached: true,
-            editIndicator: indicator,
-            testInput: '',
-            expectedOutput: '',
-            loopRunning: false,
-            loopEvents: [],
-            loopResult: null,
-          },
-        }));
-        continue; // next program — no API call needed
-      }
-
-      // --- Cache miss or stale — call the transform API ---
-      try {
-        const resp = await fetch('/api/demystifier/transform', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            program_content: program.content,
-            file_path: program.path,
-            repo_url: repoUrl,
-            commit_sha: commitSha,
-            branch,
-            target_lang: targetLang,
-            target_db: targetDb,
-            ...(testingMode && { testing_mode: true }),
-          }),
+    for (let i = 0; i < chosen.length; i++) {
+      if (controller.signal.aborted) {
+        const rest = chosen.slice(i);
+        setResults(prev => {
+          const next = { ...prev };
+          for (const p of rest) next[p.path] = emptyResult(p, 'cancelled', 'Cancelled before it started.');
+          return next;
         });
-
-        if (!resp.ok) {
-          const err = await resp.json().catch(() => ({ error: 'Transform failed' }));
-          throw new Error(err.error || `HTTP ${resp.status}`);
-        }
-
-        const data = await resp.json();
-        const cobolSrc = data.cobol_source || program.content;
-        const modernSrc = data.modern_source || '';
-        const apiCached = data.cached ?? false;
-
-        // Persist to localStorage for future runs at the same commit
-        setCachedTransform(repoUrl, branch, program.path, targetLang, targetDb, commitSha, cobolSrc, modernSrc, data.file_tree || []);
-
-        let editedSrc: string;
-        let indicator: 'Original' | 'Cached' | 'Edited';
-        if (savedEdits) {
-          editedSrc = savedEdits;
-          indicator = 'Edited';
-        } else {
-          editedSrc = modernSrc;
-          indicator = apiCached ? 'Cached' : 'Original';
-        }
-
-        setResults(prev => ({
-          ...prev,
-          [program.path]: {
-            cobolSource: cobolSrc,
-            modernSource: modernSrc,
-            editedModernSource: editedSrc,
-            fileTree: data.file_tree || [],
-            cached: apiCached,
-            editIndicator: indicator,
-            testInput: '',
-            expectedOutput: '',
-            loopRunning: false,
-            loopEvents: [],
-            loopResult: null,
-          },
-        }));
-      } catch (e) {
-        // Store a placeholder result so the tab still appears, but with empty output
-        setResults(prev => ({
-          ...prev,
-          [program.path]: {
-            cobolSource: program.content,
-            modernSource: '',
-            editedModernSource: '',
-            fileTree: [],
-            cached: false,
-            editIndicator: 'Original',
-            testInput: '',
-            expectedOutput: '',
-            loopRunning: false,
-            loopEvents: [],
-            loopResult: null,
-          },
-        }));
-        // Continue transforming remaining programs — don't abort the batch
+        break;
       }
+      const program = chosen[i];
+      setBatchProgress({ done: i, total: chosen.length, current: program.name });
+      const result = await transformProgram(program, controller.signal);
+      setResults(prev => ({ ...prev, [program.path]: result }));
     }
 
-    setBatchProgress({ done: programs.length, total: programs.length, current: '' });
+    if (batchAbortRef.current === controller) batchAbortRef.current = null;
+    setBatchProgress({ done: chosen.length, total: chosen.length, current: '' });
     setBatchTransforming(false);
     setBatchDone(true);
-    setActiveTab(programs[0]?.path || '');
-  }, [programs, repoUrl, commitSha, branch, targetLang, targetDb, fetchSavedEdits]);
+    setActiveTab(chosen[0].path);
+  }, [programs, selectedPaths, transformProgram]);
 
-  /* ---------- Transform: save edits on change (debounced 2s) ---------- */
+  const handleCancelBatch = useCallback(() => {
+    batchAbortRef.current?.abort();
+  }, []);
 
+  /** Transform one failed or cancelled program again. */
+  const handleRetry = useCallback(async (path: string) => {
+    const program = programs.find(p => p.path === path);
+    if (!program) return;
+    retryAbortRef.current?.abort();
+    const controller = new AbortController();
+    retryAbortRef.current = controller;
+    setRetryingPath(path);
+    const result = await transformProgram(program, controller.signal);
+    if (controller.signal.aborted) return;
+    setResults(prev => ({ ...prev, [path]: result }));
+    setRetryingPath(null);
+  }, [programs, transformProgram]);
+
+  // Leaving the workspace (Back, another product, closing) stops any batch or retry
+  useEffect(() => {
+    return () => {
+      batchAbortRef.current?.abort();
+      retryAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleToggleSelected = useCallback((path: string) => {
+    setSelectedPaths(prev => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
+
+  const handleSetAllSelected = useCallback((all: boolean) => {
+    setSelectedPaths(all ? new Set(programs.map(p => p.path)) : new Set());
+  }, [programs]);
+
+  const batchPrograms = useMemo(
+    () => programs.filter(p => batchPaths.includes(p.path)),
+    [programs, batchPaths],
+  );
+
+  /* ---------- Transform: edits stay in this browser session ---------- */
+
+  // Nothing is sent to the server: the edits are this user's own and never
+  // change the shared cached result that other users are served.
   const handleModernCodeEdit = useCallback((newCode: string) => {
     setResults(prev => {
       const current = prev[activeTab];
@@ -559,34 +662,22 @@ export function XformWorkspace({
         [activeTab]: { ...current, editedModernSource: newCode, editIndicator: 'Edited' },
       };
     });
+  }, [activeTab]);
 
-    if (editTimerRef.current) clearTimeout(editTimerRef.current);
-    editTimerRef.current = setTimeout(async () => {
-      try {
-        await fetch('/api/demystifier/transform/save-code', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            repo_url: repoUrl,
-            branch,
-            file_path: activeTab,
-            content: newCode,
-            target_lang: targetLang,
-            commit_sha: commitSha,
-          }),
-        });
-      } catch {
-        // Non-fatal save failure
-      }
-    }, 2000);
-  }, [activeTab, repoUrl, branch, targetLang, commitSha]);
-
-  // Cleanup edit timer on unmount
-  useEffect(() => {
-    return () => {
-      if (editTimerRef.current) clearTimeout(editTimerRef.current);
-    };
-  }, []);
+  const handleRevertEdits = useCallback(() => {
+    setResults(prev => {
+      const current = prev[activeTab];
+      if (!current) return prev;
+      return {
+        ...prev,
+        [activeTab]: {
+          ...current,
+          editedModernSource: current.modernSource,
+          editIndicator: current.cached ? 'Cached' : 'Original',
+        },
+      };
+    });
+  }, [activeTab]);
 
   /* ---------- Per-tab test input / expected output handlers ---------- */
 
@@ -735,12 +826,200 @@ export function XformWorkspace({
         }));
       }
     }
-  }, [activeTab, results, programs, targetLang, targetDb]);
+  }, [activeTab, results, programs, targetLang, targetDb, testingMode]);
 
   // Cleanup loop abort on unmount
   useEffect(() => {
     return () => {
       if (loopAbortRef.current) loopAbortRef.current.abort();
+    };
+  }, []);
+
+  /* ---------- Standards check: format + every gate, in the sandbox (Java) ---------- */
+
+  const verifyAbortRef = useRef<AbortController | null>(null);
+
+  const handleVerify = useCallback(async () => {
+    const result = results[activeTab];
+    if (!result) return;
+    const tabPath = activeTab;
+    const source = result.editedModernSource || result.modernSource;
+    const setVerify = (v: Partial<VerifyState>) =>
+      setResults(prev => {
+        const current = prev[tabPath];
+        if (!current) return prev;
+        const base: VerifyState = current.verify || { running: false, step: '', report: null, error: null, source: '' };
+        return { ...prev, [tabPath]: { ...current, verify: { ...base, ...v } } };
+      });
+
+    if (verifyAbortRef.current) verifyAbortRef.current.abort();
+    const controller = new AbortController();
+    verifyAbortRef.current = controller;
+    setVerify({ running: true, step: 'Starting...', report: null, error: null, source });
+
+    try {
+      const resp = await fetch('/api/demystifier/transform/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ modern_source: source }),
+        signal: controller.signal,
+      });
+      if (!resp.ok || !resp.body) {
+        const err = await resp.json().catch(() => ({ error: 'The standards check failed. Please try again.' }));
+        setVerify({ error: err.error || 'The standards check failed. Please try again.' });
+        return;
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const handle = (line: string) => {
+        if (!line.trim()) return;
+        try {
+          const event = JSON.parse(line);
+          if (event.type === 'status') setVerify({ step: event.message || '' });
+          else if (event.type === 'result') setVerify({ report: event.report as VerifyReport });
+          else if (event.type === 'error') setVerify({ error: event.error || event.message || 'The standards check failed.' });
+        } catch {
+          // skip malformed lines
+        }
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        lines.forEach(handle);
+      }
+      handle(buffer);
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') return;
+      setVerify({ error: 'The standards check failed. Please try again.' });
+    } finally {
+      if (!controller.signal.aborted) setVerify({ running: false });
+    }
+  }, [activeTab, results]);
+
+  /** Use the code exactly as the standard formatted it (shown as Edited; Revert undoes it). */
+  const handleApplyFormatting = useCallback(() => {
+    setResults(prev => {
+      const current = prev[activeTab];
+      const formatted = current?.verify?.report?.formatted_source;
+      if (!current || !formatted || !current.verify?.report) return prev;
+      return {
+        ...prev,
+        [activeTab]: {
+          ...current,
+          editedModernSource: formatted,
+          editIndicator: 'Edited',
+          verify: {
+            ...current.verify,
+            source: formatted,
+            report: {
+              ...current.verify.report,
+              formatted_source: null,
+              formatting: { ...current.verify.report.formatting, files_changed: 0 },
+            },
+          },
+        },
+      };
+    });
+  }, [activeTab]);
+
+  useEffect(() => {
+    return () => {
+      if (verifyAbortRef.current) verifyAbortRef.current.abort();
+    };
+  }, []);
+
+  /* ---------- Fix with AI: fix the failing checks (Java), each round re-checked in the sandbox ---------- */
+
+  const fixAbortRef = useRef<AbortController | null>(null);
+
+  const handleFix = useCallback(async () => {
+    const result = results[activeTab];
+    const program = programs.find(p => p.path === activeTab);
+    if (!result || !program) return;
+    const tabPath = activeTab;
+    const source = result.editedModernSource || result.modernSource;
+    const setFix = (v: Partial<FixState>) =>
+      setResults(prev => {
+        const current = prev[tabPath];
+        if (!current) return prev;
+        const base: FixState = current.fix || { running: false, step: '', result: null, error: null };
+        return { ...prev, [tabPath]: { ...current, fix: { ...base, ...v } } };
+      });
+
+    if (fixAbortRef.current) fixAbortRef.current.abort();
+    const controller = new AbortController();
+    fixAbortRef.current = controller;
+    setFix({ running: true, step: 'Starting...', result: null, error: null });
+
+    const applyResult = (fixResult: FixResult) =>
+      setResults(prev => {
+        const current = prev[tabPath];
+        if (!current) return prev;
+        const updated: ProgramTransformResult = { ...current, fix: { ...(current.fix as FixState), result: fixResult } };
+        if (fixResult.source) {
+          // The best version replaces the code (shown as Edited; Revert undoes it) and its report is shown
+          updated.editedModernSource = fixResult.source;
+          updated.editIndicator = 'Edited';
+          updated.verify = { running: false, step: '', error: null, report: fixResult.report, source: fixResult.source };
+        }
+        return { ...prev, [tabPath]: updated };
+      });
+
+    try {
+      const resp = await fetch('/api/demystifier/transform/fix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          modern_source: source,
+          cobol_source: program.content,
+          ...(testingMode && { testing_mode: true }),
+        }),
+        signal: controller.signal,
+      });
+      if (!resp.ok || !resp.body) {
+        const err = await resp.json().catch(() => ({ error: 'Fixing with AI failed. Please try again.' }));
+        setFix({ error: err.error || 'Fixing with AI failed. Please try again.' });
+        return;
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      const handle = (line: string) => {
+        if (!line.trim()) return;
+        try {
+          const event = JSON.parse(line);
+          if (event.type === 'status') setFix({ step: event.message || '' });
+          else if (event.type === 'round') setFix({ step: `Round ${event.round}: ${event.applied} change(s) applied` });
+          else if (event.type === 'result') applyResult(event.result as FixResult);
+          else if (event.type === 'error') setFix({ error: event.error || event.message || 'Fixing with AI failed.' });
+        } catch {
+          // skip malformed lines
+        }
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        lines.forEach(handle);
+      }
+      handle(buffer);
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') return;
+      setFix({ error: 'Fixing with AI failed. Please try again.' });
+    } finally {
+      if (!controller.signal.aborted) setFix({ running: false });
+    }
+  }, [activeTab, results, programs, testingMode]);
+
+  useEffect(() => {
+    return () => {
+      if (fixAbortRef.current) fixAbortRef.current.abort();
     };
   }, []);
 
@@ -763,6 +1042,7 @@ export function XformWorkspace({
 
     setCobolRunLoading(true);
     setCobolRunError(null);
+    setCobolRunNote(null);
     try {
       const res = await fetch('/api/demystifier/cobol-run', {
         method: 'POST',
@@ -775,6 +1055,10 @@ export function XformWorkspace({
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || `API returned ${res.status}`);
+      }
+      if (!data.success && data.cannot_run) {
+        setCobolRunNote(data.build_errors);
+        return;
       }
       if (!data.success) {
         throw new Error(data.build_errors || data.stderr || 'COBOL run failed');
@@ -816,7 +1100,8 @@ export function XformWorkspace({
         }),
       });
       if (!res.ok) {
-        throw new Error(`API returned ${res.status}`);
+        const err = await res.json().catch(() => null);
+        throw new Error(err && typeof err.error === 'string' ? err.error : `Performance analysis failed (server error ${res.status}).`);
       }
       const data: PerfData = await res.json();
       setPerfData(data);
@@ -826,7 +1111,7 @@ export function XformWorkspace({
     } finally {
       setPerfLoading(false);
     }
-  }, [activeTab, results, programs, langLabel]);
+  }, [activeTab, results, programs, langLabel, testingMode]);
 
   /* ---------- Execution benchmark ---------- */
 
@@ -909,7 +1194,8 @@ export function XformWorkspace({
       {stage === 'transform' && (
         <div className="flex-1 flex flex-col overflow-hidden">
           <TransformStage
-            programs={programs}
+            programs={batchPrograms}
+            skippedCount={skipped.length}
             results={results}
             activeTab={activeTab}
             onTabChange={setActiveTab}
@@ -917,11 +1203,18 @@ export function XformWorkspace({
             batchProgress={batchProgress}
             batchDone={batchDone}
             langLabel={langLabel}
+            onCancelBatch={handleCancelBatch}
+            onRetry={handleRetry}
+            retryingPath={retryingPath}
             onModernCodeEdit={handleModernCodeEdit}
+            onRevertEdits={handleRevertEdits}
             onProceedToParity={() => setStage('parity')}
             onTestInputChange={handleTestInputChange}
             onExpectedOutputChange={handleExpectedOutputChange}
             onRunLoop={handleRunLoop}
+            onVerify={handleVerify}
+            onApplyFormatting={handleApplyFormatting}
+            onFix={handleFix}
           />
         </div>
       )}
@@ -930,6 +1223,10 @@ export function XformWorkspace({
         {stage === 'plan' && (
           <PlanStage
             programs={programs}
+            skipped={skipped}
+            selected={selectedPaths}
+            onToggle={handleToggleSelected}
+            onSetAll={handleSetAllSelected}
             onStartBatchTransform={handleStartBatchTransform}
           />
         )}
@@ -952,6 +1249,7 @@ export function XformWorkspace({
             onRunCobol={handleRunCobol}
             cobolRunLoading={cobolRunLoading}
             cobolRunError={cobolRunError}
+            cobolRunNote={cobolRunNote}
           />
         )}
         {stage === 'performance' && (
@@ -975,21 +1273,55 @@ export function XformWorkspace({
   );
 }
 
+/** How each program's outcome is shown in the batch progress list. */
+const STATUS_CHIPS: Record<ProgramTransformResult['status'], { icon: string; suffix: string; className: string }> = {
+  done: { icon: '\u2713', suffix: '', className: 'text-[#45c4b0] border-[#45c4b0]/20' },
+  cached: { icon: '\u21BB', suffix: ' (cached)', className: 'text-[#60a5fa] border-[#60a5fa]/20' },
+  failed: { icon: '\u2717', suffix: ' (failed)', className: 'text-[#f87171] border-[#f87171]/30' },
+  cancelled: { icon: '\u2298', suffix: ' (cancelled)', className: 'text-[#7a869a] border-[#2a3140]' },
+};
+
 /* ---------- Plan Stage ---------- */
 
 function PlanStage({
   programs,
+  skipped,
+  selected,
+  onToggle,
+  onSetAll,
   onStartBatchTransform,
 }: {
   programs: ProgramEntry[];
+  skipped: SkippedFile[];
+  selected: Set<string>;
+  onToggle: (path: string) => void;
+  onSetAll: (all: boolean) => void;
   onStartBatchTransform: () => void;
 }) {
+  const selectedCount = programs.filter(p => selected.has(p.path)).length;
+  const allSelected = programs.length > 0 && selectedCount === programs.length;
+
+  const skippedList = skipped.length > 0 && (
+    <div className="bg-[#0c1018] border border-[#1e2736] rounded-xl overflow-hidden mb-6">
+      <div className="px-4 py-2.5 border-b border-[#1e2736] text-[10px] font-semibold text-[#5b6577] uppercase tracking-wider" style={mono}>
+        Not transformed ({skipped.length})
+      </div>
+      {skipped.map(f => (
+        <div key={f.path} className="flex items-center gap-4 px-4 py-2 border-b border-[#1e2736]/50 last:border-b-0">
+          <span className="text-[11px] text-[#7a869a] w-56 truncate" style={mono} title={f.path}>{f.path}</span>
+          <span className="text-[11px] text-[#5b6577]" style={sans}>{f.reason}</span>
+        </div>
+      ))}
+    </div>
+  );
+
   if (programs.length === 0) {
     return (
-      <div className="max-w-4xl mx-auto mt-12 text-center">
-        <p className="text-[13px] text-[#7a869a]" style={sans}>
-          No COBOL program files (.cbl, .cob) found in the repository sources.
+      <div className="max-w-4xl mx-auto mt-12">
+        <p className="text-[13px] text-[#7a869a] text-center mb-6" style={sans}>
+          No COBOL programs found in the repository sources.
         </p>
+        {skippedList}
       </div>
     );
   }
@@ -1000,14 +1332,22 @@ function PlanStage({
         Programs to Transform
       </h2>
       <p className="text-[11px] text-[#7a869a] mb-4" style={sans}>
-        All programs will be transformed sequentially. Complexity is computed from LOC, call depth, and SQL density.
+        Choose the programs to transform; they are transformed one after another. Complexity is computed from LOC, call depth, and SQL density.
       </p>
 
-      {/* Read-only summary table */}
       <div className="bg-[#0c1018] border border-[#1e2736] rounded-xl overflow-hidden mb-6">
         <table className="w-full">
           <thead>
             <tr className="border-b border-[#1e2736]">
+              <th className="w-10 pl-4 py-2.5 text-left">
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  onChange={() => onSetAll(!allSelected)}
+                  aria-label={allSelected ? 'Select no programs' : 'Select all programs'}
+                  className="accent-[#45c4b0] cursor-pointer"
+                />
+              </th>
               <th className="text-left px-4 py-2.5 text-[10px] font-semibold text-[#5b6577] uppercase tracking-wider" style={mono}>Program</th>
               <th className="text-left px-4 py-2.5 text-[10px] font-semibold text-[#5b6577] uppercase tracking-wider" style={mono}>Path</th>
               <th className="text-right px-4 py-2.5 text-[10px] font-semibold text-[#5b6577] uppercase tracking-wider" style={mono}>LOC</th>
@@ -1018,7 +1358,21 @@ function PlanStage({
           </thead>
           <tbody>
             {programs.map((p) => (
-              <tr key={p.path} className="border-b border-[#1e2736]/50 last:border-b-0">
+              <tr
+                key={p.path}
+                onClick={() => onToggle(p.path)}
+                className={`border-b border-[#1e2736]/50 last:border-b-0 cursor-pointer hover:bg-[#111823] ${selected.has(p.path) ? '' : 'opacity-50'}`}
+              >
+                <td className="w-10 pl-4 py-3">
+                  <input
+                    type="checkbox"
+                    checked={selected.has(p.path)}
+                    onChange={() => onToggle(p.path)}
+                    onClick={e => e.stopPropagation()}
+                    aria-label={`Transform ${p.name}`}
+                    className="accent-[#45c4b0] cursor-pointer"
+                  />
+                </td>
                 <td className="px-4 py-3">
                   <span className="text-[12px] font-semibold text-[#dbe4f0]" style={mono}>{p.name}</span>
                 </td>
@@ -1052,13 +1406,19 @@ function PlanStage({
         </table>
       </div>
 
-      <div className="flex justify-end">
+      {skippedList}
+
+      <div className="flex items-center justify-end gap-4">
+        <span className="text-[11px] text-[#5b6577]" style={mono}>
+          {selectedCount} of {programs.length} selected
+        </span>
         <button
           onClick={onStartBatchTransform}
-          className="px-5 py-2 text-[12px] font-semibold rounded-lg bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3db3a0] transition-colors"
+          disabled={selectedCount === 0}
+          className="px-5 py-2 text-[12px] font-semibold rounded-lg bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3db3a0] transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
           style={mono}
         >
-          Transform All {programs.length} Program{programs.length !== 1 ? 's' : ''}
+          Transform {selectedCount} Program{selectedCount !== 1 ? 's' : ''}
         </button>
       </div>
     </div>
@@ -1069,6 +1429,7 @@ function PlanStage({
 
 function TransformStage({
   programs,
+  skippedCount,
   results,
   activeTab,
   onTabChange,
@@ -1076,13 +1437,21 @@ function TransformStage({
   batchProgress,
   batchDone,
   langLabel,
+  onCancelBatch,
+  onRetry,
+  retryingPath,
   onModernCodeEdit,
+  onRevertEdits,
   onProceedToParity,
   onTestInputChange,
   onExpectedOutputChange,
   onRunLoop,
+  onVerify,
+  onApplyFormatting,
+  onFix,
 }: {
   programs: ProgramEntry[];
+  skippedCount: number;
   results: Record<string, ProgramTransformResult>;
   activeTab: string;
   onTabChange: (path: string) => void;
@@ -1090,11 +1459,18 @@ function TransformStage({
   batchProgress: { done: number; total: number; current: string };
   batchDone: boolean;
   langLabel: string;
+  onCancelBatch: () => void;
+  onRetry: (path: string) => void;
+  retryingPath: string | null;
   onModernCodeEdit: (code: string) => void;
+  onRevertEdits: () => void;
   onProceedToParity: () => void;
   onTestInputChange: (v: string) => void;
   onExpectedOutputChange: (v: string) => void;
   onRunLoop: () => void;
+  onVerify: () => void;
+  onApplyFormatting: () => void;
+  onFix: () => void;
 }) {
   const activeResult = results[activeTab] || null;
   const activeProgram = programs.find(p => p.path === activeTab);
@@ -1143,23 +1519,27 @@ function TransformStage({
         <p className="text-[11px] text-[#5b6577]" style={mono}>
           {batchProgress.done} / {batchProgress.total} complete
         </p>
+        <button
+          onClick={onCancelBatch}
+          className="mt-4 px-4 py-1.5 text-[11px] font-semibold rounded-md border border-[#2a3140] text-[#9fb0c6] hover:text-[#e6edf7] hover:border-[#f87171] transition-colors"
+          style={mono}
+          title="Stop the batch: nothing more is sent"
+        >
+          Cancel
+        </button>
 
         {/* Completed tabs preview */}
         {batchProgress.done > 0 && (
           <div className="mt-6 flex flex-wrap gap-2 justify-center">
             {programs.slice(0, batchProgress.done).map(p => {
-              const wasCached = results[p.path]?.cached;
+              const chip = STATUS_CHIPS[results[p.path]?.status ?? 'done'];
               return (
                 <span
                   key={p.path}
-                  className={`px-3 py-1 text-[10px] rounded-md border ${
-                    wasCached
-                      ? 'bg-[#182233] text-[#60a5fa] border-[#60a5fa]/20'
-                      : 'bg-[#182233] text-[#45c4b0] border-[#45c4b0]/20'
-                  }`}
+                  className={`px-3 py-1 text-[10px] rounded-md border bg-[#182233] ${chip.className}`}
                   style={mono}
                 >
-                  {wasCached ? '\u21BB' : '\u2713'} {p.name}{wasCached ? ' (cached)' : ''}
+                  {chip.icon} {p.name}{chip.suffix}
                 </span>
               );
             })}
@@ -1192,8 +1572,30 @@ function TransformStage({
     Original: { bg: 'bg-[#45c4b0]/10', border: 'border-[#45c4b0]/30', text: 'text-[#45c4b0]' },
     Cached: { bg: 'bg-[#60a5fa]/10', border: 'border-[#60a5fa]/30', text: 'text-[#60a5fa]' },
     Edited: { bg: 'bg-[#fbbf24]/10', border: 'border-[#fbbf24]/30', text: 'text-[#fbbf24]' },
+    Failed: { bg: 'bg-[#f87171]/10', border: 'border-[#f87171]/30', text: 'text-[#f87171]' },
+    Cancelled: { bg: 'bg-[#5b6577]/10', border: 'border-[#5b6577]/30', text: 'text-[#7a869a]' },
   };
-  const ic = indicatorColors[activeResult.editIndicator];
+  const notTransformed = activeResult.status === 'failed' || activeResult.status === 'cancelled';
+  const badge = activeResult.status === 'failed' ? 'Failed'
+    : activeResult.status === 'cancelled' ? 'Cancelled'
+    : activeResult.editIndicator;
+  const ic = indicatorColors[badge];
+
+  // e.g. "5 done · 1 failed · 3 skipped (not programs)"
+  const counts = { done: 0, failed: 0, cancelled: 0 };
+  for (const p of programs) {
+    const st = results[p.path]?.status;
+    if (st === 'done' || st === 'cached') counts.done++;
+    else if (st === 'failed') counts.failed++;
+    else if (st === 'cancelled') counts.cancelled++;
+  }
+  const summary = [
+    `${counts.done} done`,
+    counts.failed ? `${counts.failed} failed` : '',
+    counts.cancelled ? `${counts.cancelled} cancelled` : '',
+    // files the Plan step set aside (screen maps, data, empty files), not programs still to do
+    skippedCount ? `${skippedCount} skipped (not programs)` : '',
+  ].filter(Boolean).join(' \u00B7 ');
 
   return (
     <div className="flex flex-col h-full">
@@ -1205,6 +1607,8 @@ function TransformStage({
             const isActive = p.path === activeTab;
             const pResult = results[p.path];
             const isEdited = pResult?.editIndicator === 'Edited';
+            const isFailed = pResult?.status === 'failed';
+            const isCancelled = pResult?.status === 'cancelled';
             return (
               <button
                 key={p.path}
@@ -1221,14 +1625,31 @@ function TransformStage({
               >
                 {p.name}
                 {isEdited && <span className="ml-1.5 text-[#fbbf24]">{'\u2022'}</span>}
+                {isFailed && <span className="ml-1.5 text-[#f87171]" aria-label="failed">{'\u2717'}</span>}
+                {isCancelled && <span className="ml-1.5 text-[#7a869a]" aria-label="cancelled">{'\u2298'}</span>}
               </button>
             );
           })}
         </div>
         <div className="flex items-center gap-3">
-          <span className={`text-[9px] font-semibold px-2 py-0.5 rounded-full border ${ic.bg} ${ic.border} ${ic.text}`} style={mono}>
-            {activeResult.editIndicator}{activeResult.cached && activeResult.editIndicator === 'Cached' ? ' (from cache)' : ''}
+          <span className="text-[10px] text-[#5b6577] whitespace-nowrap" style={mono}>{summary}</span>
+          <span
+            className={`text-[9px] font-semibold px-2 py-0.5 rounded-full border ${ic.bg} ${ic.border} ${ic.text}`}
+            style={mono}
+            title={activeResult.editIndicator === 'Edited' ? 'Your edits stay in this browser tab only; they are not saved or shared' : undefined}
+          >
+            {badge}{activeResult.cached && badge === 'Cached' ? ' (from cache)' : ''}
           </span>
+          {activeResult.editIndicator === 'Edited' && (
+            <button
+              onClick={onRevertEdits}
+              className="px-2.5 py-1 text-[10px] font-semibold rounded-md border border-[#2a3140] text-[#9fb0c6] hover:text-[#e6edf7] hover:border-[#45c4b0] transition-colors"
+              style={mono}
+              title="Discard your edits to this program and show the generated code again"
+            >
+              Revert
+            </button>
+          )}
           <button
             onClick={onProceedToParity}
             className="px-4 py-1.5 text-[11px] font-semibold rounded-md bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3db3a0] transition-colors"
@@ -1274,7 +1695,25 @@ function TransformStage({
           </div>
         </div>
 
+        {/* RIGHT when not transformed: the reason and Retry */}
+        {notTransformed && (
+          <div className="flex-1 flex flex-col items-center justify-center min-w-0 gap-3 px-6 text-center bg-[#0a0e14]">
+            <span className={`text-[13px] ${activeResult.status === 'failed' ? 'text-[#f87171]' : 'text-[#7a869a]'}`} style={mono}>
+              {activeResult.status === 'failed' ? '\u2717' : '\u2298'} {activeResult.error}
+            </span>
+            <button
+              onClick={() => onRetry(activeTab)}
+              disabled={retryingPath === activeTab}
+              className="px-4 py-1.5 text-[11px] font-semibold rounded-md bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3db3a0] transition-colors disabled:opacity-50"
+              style={mono}
+            >
+              {retryingPath === activeTab ? 'Transforming\u2026' : 'Retry'}
+            </button>
+          </div>
+        )}
+
         {/* RIGHT: Modern Output (editable, CodeFlux-style) */}
+        {!notTransformed && (
         <div className="flex-1 flex flex-col min-w-0">
           {/* File tab bar */}
           <div className="flex items-center justify-between bg-[#0c1018] border-b border-[#1e2736] shrink-0" style={{ minHeight: 36 }}>
@@ -1350,6 +1789,7 @@ function TransformStage({
             />
           </div>
         </div>
+        )}
       </div>
 
       {/* ── Results panel (below the code) ─────────────── */}
@@ -1519,8 +1959,244 @@ function TransformStage({
               </div>
             )}
           </div>
+
+          {/* Right: Standards check (projects built on the Yumesorai Java standard) */}
+          {activeResult.fileTree.includes('yumesorai-java-parent/pom.xml') && (
+            <StandardsPanel
+              verify={activeResult.verify}
+              fix={activeResult.fix}
+              currentSource={activeResult.editedModernSource || activeResult.modernSource}
+              onVerify={onVerify}
+              onApplyFormatting={onApplyFormatting}
+              onFix={onFix}
+            />
+          )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/* ---------- Standards check panel ---------- */
+
+const GATE_STYLE: Record<VerifyGate['status'], { icon: string; color: string }> = {
+  passed: { icon: '✓', color: '#4ade80' },
+  failed: { icon: '✗', color: '#f87171' },
+  not_run: { icon: '–', color: '#5b6577' },
+};
+
+const FIX_STOP: Record<string, string> = {
+  passed: 'all checks pass',
+  max_rounds: 'stopped after 3 rounds',
+  no_progress: 'stopped: a round did not improve the checks',
+  no_valid_edits: 'stopped: the AI proposed no change that could be applied',
+  unusable_answer: "stopped: the AI's answer could not be used",
+  answer_too_long: "stopped: the AI's answer was too long",
+  nothing_to_fix: 'nothing the AI can fix in the code',
+  build_error: 'stopped: the build could not finish (for example, it ran out of time)',
+  check_failed: 'stopped: a sandbox check could not finish; kept the best version',
+  ai_error: 'stopped: the AI service could not be reached; kept the best version',
+};
+
+function FixSummary({ fix }: { fix: FixState }) {
+  const r = fix.result;
+  if (!r) return null;
+  const cost = r.usage.cost !== null && r.usage.cost !== undefined ? ` · $${r.usage.cost.toFixed(2)}` : '';
+  return (
+    <div className="mt-2 p-2 rounded-md bg-[#111823] border border-[#232c3c]">
+      <p className="text-[10px] text-[#9fb0c6]" style={sans}>
+        <span className="font-semibold" style={{ color: r.status === 'passed' ? '#4ade80' : '#fbbf24' }}>AI fix:</span>{' '}
+        {FIX_STOP[r.stop] || r.stop}
+        {r.source ? '' : ' (code unchanged)'}
+      </p>
+      <p className="text-[9px] text-[#7a869a] mt-0.5" style={mono}>
+        {r.cached ? 'saved result' : `${r.ai_calls} AI call${r.ai_calls !== 1 ? 's' : ''}${cost} · ${Math.round(r.seconds)} s`}
+        {r.best_round > 0 ? ` · kept round ${r.best_round}` : ''}
+      </p>
+      {r.changes.length > 0 && (
+        <ul className="mt-1 space-y-1">
+          {r.changes.map((c, i) => (
+            <li key={i} className="text-[9px] leading-snug" style={mono}>
+              <span className="text-[#60a5fa]">{c.path.split('/').pop()}</span>
+              {c.review && <span className="ml-1 px-1 rounded bg-[#fbbf24]/15 text-[#fbbf24]">review</span>}
+              <span className="text-[#7a869a] ml-1" style={sans}>{c.reason}</span>
+              {c.changes_test_expectation && c.cobol_evidence && (
+                <span className="block ml-2 text-[#5b6577]" style={sans}>COBOL: {c.cobol_evidence}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function StandardsPanel({
+  verify,
+  fix,
+  currentSource,
+  onVerify,
+  onApplyFormatting,
+  onFix,
+}: {
+  verify: VerifyState | undefined;
+  fix: FixState | undefined;
+  currentSource: string;
+  onVerify: () => void;
+  onApplyFormatting: () => void;
+  onFix: () => void;
+}) {
+  const [openGate, setOpenGate] = useState<string | null>(null);
+  const report = verify?.report || null;
+  const stale = !!report && !verify?.running && verify?.source !== currentSource;
+  const failing = report ? report.gates.filter(g => g.status === 'failed').length : 0;
+
+  return (
+    <div className="w-[380px] shrink-0 px-4 py-3 max-h-[220px] overflow-y-auto">
+      <div className="flex items-center justify-between mb-2">
+        <span className="text-[10px] text-[#5b6577] uppercase tracking-wider font-semibold" style={mono}>
+          Standards Check
+        </span>
+        {!verify?.running && !fix?.running && (
+          <button
+            onClick={onVerify}
+            className="px-3 py-1 text-[10px] font-semibold rounded-md bg-[#45c4b0] text-[#0a0e14] hover:bg-[#3bb09e] transition-colors"
+            style={mono}
+          >
+            {report ? 'Check again' : 'Verify'}
+          </button>
+        )}
+      </div>
+
+      {!verify && (
+        <p className="text-[10px] text-[#7a869a] leading-relaxed" style={sans}>
+          Builds this project in an isolated sandbox and runs every check of the Yumesorai Java
+          standard: compile, Error Prone, tests, architecture rules, Google style, SpotBugs, PMD
+          and the SBOM. Takes about a minute.
+        </p>
+      )}
+
+      {fix?.running && (
+        <div className="flex items-center gap-2 p-2 mb-2 bg-[#111823] border border-[#232c3c] rounded-md">
+          <div className="w-3.5 h-3.5 border-2 border-[#60a5fa] border-t-transparent rounded-full animate-spin shrink-0" />
+          <span className="text-[10px] text-[#9fb0c6]" style={mono}>{fix.step || 'Working...'}</span>
+        </div>
+      )}
+      {fix?.error && !fix.running && (
+        <p className="text-[10px] text-[#f87171] mb-2" style={sans}>{fix.error}</p>
+      )}
+      {fix?.result && !fix.running && <FixSummary fix={fix} />}
+
+      {verify?.running && (
+        <div className="flex items-center gap-2 p-2 bg-[#111823] border border-[#232c3c] rounded-md">
+          <div className="w-3.5 h-3.5 border-2 border-[#45c4b0] border-t-transparent rounded-full animate-spin shrink-0" />
+          <span className="text-[10px] text-[#9fb0c6]" style={mono}>{verify.step || 'Working...'}</span>
+        </div>
+      )}
+
+      {verify?.error && !verify.running && (
+        <p className="text-[10px] text-[#f87171]" style={sans}>{verify.error}</p>
+      )}
+
+      {report && !verify?.running && (
+        <div>
+          <div className={`flex items-center gap-2 px-2 py-1.5 mb-2 rounded-md border ${
+            report.status === 'passed' ? 'bg-[#4ade80]/10 border-[#4ade80]/30' : 'bg-[#f87171]/10 border-[#f87171]/30'
+          }`}>
+            <span className="text-[11px] font-semibold" style={{ ...mono, color: report.status === 'passed' ? '#4ade80' : '#f87171' }}>
+              {report.status === 'passed'
+                ? 'All checks passed'
+                : report.status === 'error'
+                  ? 'The build could not finish'
+                  : `${failing} check${failing !== 1 ? 's' : ''} failed`}
+            </span>
+            <span className="text-[9px] text-[#7a869a] ml-auto" style={mono}>
+              {report.cached ? 'saved result' : `${Math.round(report.timing_s.total)} s`}
+            </span>
+          </div>
+
+          {stale && (
+            <p className="text-[9px] text-[#fbbf24] mb-2" style={sans}>
+              The code has changed since this check. Check again to verify the current code.
+            </p>
+          )}
+
+          {report.status !== 'passed' && !stale && !fix?.running && (
+            <button
+              onClick={onFix}
+              className="w-full mb-2 px-3 py-1 text-[10px] font-semibold rounded-md border border-[#60a5fa]/40 text-[#60a5fa] hover:bg-[#60a5fa]/10 transition-colors"
+              style={mono}
+            >
+              Fix with AI (up to 3 rounds)
+            </button>
+          )}
+
+          {report.formatted_source && !stale && (
+            <div className="flex items-center gap-2 mb-2">
+              <span className="text-[9px] text-[#9fb0c6]" style={sans}>
+                {report.formatting.files_changed} file{report.formatting.files_changed !== 1 ? 's' : ''} reformatted (google-java-format)
+              </span>
+              <button
+                onClick={onApplyFormatting}
+                className="ml-auto px-2 py-0.5 text-[9px] rounded border border-[#45c4b0]/40 text-[#45c4b0] hover:bg-[#45c4b0]/10"
+                style={mono}
+              >
+                Apply formatting
+              </button>
+            </div>
+          )}
+
+          <ul className="space-y-0.5">
+            {report.gates.map(g => {
+              const style = GATE_STYLE[g.status];
+              const open = openGate === g.id && g.findings.length > 0;
+              return (
+                <li key={g.id}>
+                  <button
+                    onClick={() => setOpenGate(open ? null : g.id)}
+                    className={`w-full flex items-center gap-2 text-left px-1 py-0.5 rounded ${
+                      g.findings.length ? 'hover:bg-[#111823] cursor-pointer' : 'cursor-default'
+                    }`}
+                  >
+                    <span className="w-3 text-[11px]" style={{ color: style.color }}>{style.icon}</span>
+                    <span className="flex-1 text-[10px] text-[#9fb0c6]" style={sans}>{g.label}</span>
+                    <span className="text-[9px]" style={{ ...mono, color: style.color }}>
+                      {g.status === 'failed'
+                        ? `${g.count} issue${g.count !== 1 ? 's' : ''}`
+                        : g.status === 'not_run'
+                          ? 'not run'
+                          : g.run !== undefined
+                            ? `${g.run} run`
+                            : g.components
+                              ? `${g.components} parts`
+                              : 'ok'}
+                    </span>
+                  </button>
+                  {open && (
+                    <ul className="ml-5 mt-0.5 mb-1 space-y-1">
+                      {g.findings.map((f, i) => (
+                        <li key={i} className="text-[9px] leading-snug" style={mono}>
+                          <span className="text-[#60a5fa]">{f.file.split('/').pop()}{f.line ? `:${f.line}` : ''}</span>
+                          <span className="text-[#fbbf24] ml-1">{f.rule}</span>
+                          <span className="text-[#7a869a] ml-1" style={sans}>{f.message}</span>
+                        </li>
+                      ))}
+                      {g.count > g.findings.length && (
+                        <li className="text-[9px] text-[#5b6577]" style={sans}>and {g.count - g.findings.length} more</li>
+                      )}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+          {report.coverage_line_pct !== null && (
+            <p className="text-[9px] text-[#7a869a] mt-2" style={sans}>
+              Line coverage {report.coverage_line_pct}% (the strict profile requires 80%).
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -1568,7 +2244,7 @@ function LoopEventRow({ event, langLabel }: { event: LoopEvent; langLabel: strin
 
   const step = event.step || '';
   const icon = stepIcons[step] || '\u2022';
-  const color = stepColors[step] || '#9fb0c6';
+  const color = event.type === 'error' ? '#f87171' : (stepColors[step] || '#9fb0c6');
 
   return (
     <div>
@@ -1623,6 +2299,7 @@ function ParityStage({
   onRunCobol,
   cobolRunLoading,
   cobolRunError,
+  cobolRunNote,
 }: {
   inputData: string;
   expectedOutput: string;
@@ -1641,6 +2318,7 @@ function ParityStage({
   onRunCobol: () => void;
   cobolRunLoading: boolean;
   cobolRunError: string | null;
+  cobolRunNote: string | null;
 }) {
   const canCompare = expectedOutput.trim().length > 0 && actualOutput.trim().length > 0;
 
@@ -1708,6 +2386,14 @@ function ParityStage({
             <p className="mt-1 text-[10px] text-[#f87171]" style={mono}>
               {cobolRunError}
             </p>
+          )}
+          {cobolRunNote && (
+            <div className="mt-2 px-3 py-2 rounded-md border border-[#9fb0c6]/20 bg-[#9fb0c6]/5 text-[10px] leading-relaxed" style={mono}>
+              <p className="text-[#9fb0c6]">{cobolRunNote}</p>
+              <p className="mt-1 text-[#7a869a]">
+                To test parity, paste the output of a mainframe run into Expected Output, or open a program that runs on its own.
+              </p>
+            </div>
           )}
         </div>
 
