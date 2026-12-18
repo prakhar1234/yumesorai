@@ -14,7 +14,8 @@ export async function POST(request: NextRequest) {
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 300000);
+    // 10 minute timeout for chunked generation of large programs
+    const timeout = setTimeout(() => controller.abort(), 600000);
 
     try {
       const response = await fetch(`${FLASK_API_URL}/api/program-brd`, {
@@ -31,6 +32,22 @@ export async function POST(request: NextRequest) {
         return NextResponse.json(error, { status: response.status });
       }
 
+      const contentType = response.headers.get('Content-Type') || '';
+
+      // Pass through SSE streams for chunked BRD generation
+      if (contentType.includes('text/event-stream') && response.body) {
+        return new Response(response.body, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          },
+        });
+      }
+
+      // Standard JSON response for small programs
       const data = await response.json();
       return NextResponse.json(data);
     } catch (err: unknown) {

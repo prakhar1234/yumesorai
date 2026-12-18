@@ -364,6 +364,12 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
   const [brdData, setBrdData] = useState<BrdData | null>(null);
   const [brdFilePath, setBrdFilePath] = useState('');
   const [brdCached, setBrdCached] = useState(false);
+  const [brdChunkProgress, setBrdChunkProgress] = useState<{
+    currentChunk: number;
+    totalChunks: number;
+    lines: string;
+    phase: 'chunking' | 'merging' | 'done';
+  } | null>(null);
 
   const [brdGeneratedAt, setBrdGeneratedAt] = useState<string>('');
 
@@ -667,6 +673,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     setBrdLoading(true);
     setBrdLoadingStage('Checking for cached BRD...');
     setBrdLoadingDetail('');
+    setBrdChunkProgress(null);
     setRightPanelMode('brd');
     setHighlightedLines(null);
     setActiveLineRange(null);
@@ -701,7 +708,7 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         );
       } else {
         setBrdLoadingStage('No cached BRD — generating via AI...');
-        setBrdLoadingDetail('Full program analysis with LLM · ~30-90s');
+        setBrdLoadingDetail('Full program analysis with LLM');
       }
 
       const resp = await fetch('/api/demystifier/program-brd', {
@@ -722,41 +729,146 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
 
-      const data = await resp.json();
-      if (data.brd) {
-        setBrdData(data.brd);
-        setBrdCached(data.cached ?? false);
-        setBrdGeneratedAt(data.generated_at ?? '');
-        setBrdUpdateAvailable(false);
-        setBrdLatestCommitInfo(null);
+      const contentType = resp.headers.get('Content-Type') || '';
 
-        // Auto-check freshness when serving from cache
-        if (data.cached) {
-          fetch('/api/demystifier/program-brd/check-freshness', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath }),
-          })
-            .then(r => r.ok ? r.json() : null)
-            .then(freshness => {
-              if (freshness && freshness.updates_available) {
-                setBrdUpdateAvailable(true);
-                setBrdLatestCommitInfo({
-                  sha: freshness.latest_commit_sha,
-                  date: freshness.latest_commit_date,
-                  message: freshness.latest_commit_message,
-                });
+      if (contentType.includes('text/event-stream')) {
+        // --- Chunked SSE stream for large programs ---
+        const reader = resp.body?.getReader();
+        if (!reader) throw new Error('No response body for SSE stream');
+
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split('\n\n');
+          buffer = events.pop() || '';
+
+          for (const eventBlock of events) {
+            const lines = eventBlock.split('\n');
+            let eventType = '';
+            let eventData = '';
+
+            for (const line of lines) {
+              if (line.startsWith('event: ')) eventType = line.slice(7);
+              else if (line.startsWith('data: ')) eventData = line.slice(6);
+            }
+
+            if (!eventType || !eventData) continue;
+
+            try {
+              const parsed = JSON.parse(eventData);
+
+              switch (eventType) {
+                case 'start':
+                  setBrdLoadingStage(
+                    `Analyzing large program in ${parsed.total_chunks} chunks...`
+                  );
+                  setBrdLoadingDetail('Chunk-based analysis with cross-chunk memory');
+                  break;
+
+                case 'chunk_start':
+                  setBrdChunkProgress({
+                    currentChunk: parsed.chunk + 1,
+                    totalChunks: parsed.total_chunks,
+                    lines: parsed.lines,
+                    phase: 'chunking',
+                  });
+                  setBrdLoadingStage(
+                    `Analyzing chunk ${parsed.chunk + 1} of ${parsed.total_chunks}`
+                  );
+                  setBrdLoadingDetail(`Lines ${parsed.lines}`);
+                  break;
+
+                case 'chunk_done':
+                  setBrdChunkProgress(prev => prev ? {
+                    ...prev,
+                    currentChunk: parsed.chunks_completed,
+                  } : null);
+                  break;
+
+                case 'chunk_error':
+                  // Non-fatal: show briefly but continue
+                  setBrdLoadingDetail(
+                    `Warning: chunk ${parsed.chunk + 1} had issues, continuing...`
+                  );
+                  break;
+
+                case 'merging':
+                  setBrdChunkProgress(prev => prev ? { ...prev, phase: 'merging' } : null);
+                  setBrdLoadingStage(
+                    `Merging analysis from ${parsed.total_chunks} chunks...`
+                  );
+                  setBrdLoadingDetail('Deduplicating and combining results');
+                  break;
+
+                case 'done':
+                  if (parsed.brd) {
+                    setBrdData(parsed.brd);
+                    setBrdCached(parsed.cached ?? false);
+                    setBrdGeneratedAt(parsed.generated_at ?? '');
+                    setBrdUpdateAvailable(false);
+                    setBrdLatestCommitInfo(null);
+                    setBrdChunkProgress(null);
+                  }
+                  break;
+
+                case 'error':
+                  throw new Error(parsed.error || 'Chunked generation failed');
               }
-            })
-            .catch(() => { /* freshness check is best-effort */ });
+            } catch (parseErr) {
+              if (eventType === 'error') throw parseErr;
+              // Ignore parse errors for non-critical events
+            }
+          }
+        }
+
+        if (!brdData) {
+          // Check if we got data via the done event's setState
+          // (React state updates are async, so we rely on the done event having been processed)
         }
       } else {
-        setBrdError('No BRD data returned from API');
+        // --- Standard JSON response for small programs ---
+        const data = await resp.json();
+        if (data.brd) {
+          setBrdData(data.brd);
+          setBrdCached(data.cached ?? false);
+          setBrdGeneratedAt(data.generated_at ?? '');
+          setBrdUpdateAvailable(false);
+          setBrdLatestCommitInfo(null);
+
+          // Auto-check freshness when serving from cache
+          if (data.cached) {
+            fetch('/api/demystifier/program-brd/check-freshness', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ repo_url: repoUrl, branch, file_path: filePath }),
+            })
+              .then(r => r.ok ? r.json() : null)
+              .then(freshness => {
+                if (freshness && freshness.updates_available) {
+                  setBrdUpdateAvailable(true);
+                  setBrdLatestCommitInfo({
+                    sha: freshness.latest_commit_sha,
+                    date: freshness.latest_commit_date,
+                    message: freshness.latest_commit_message,
+                  });
+                }
+              })
+              .catch(() => { /* freshness check is best-effort */ });
+          }
+        } else {
+          setBrdError('No BRD data returned from API');
+        }
       }
     } catch (e) {
       setBrdError(e instanceof Error ? e.message : 'Unknown error');
     } finally {
       setBrdLoading(false);
+      setBrdChunkProgress(null);
     }
   }, [repoUrl, commitSha, branch, rightPanelMode, brdFilePath, fileContents]);
 
@@ -1359,6 +1471,32 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 <p className="text-[10px] text-[#5b6577] text-center" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
                   {brdLoadingDetail}
                 </p>
+              )}
+              {brdChunkProgress && (
+                <div className="w-full max-w-[200px] mt-2">
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[9px] text-[#5b6577]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                      {brdChunkProgress.phase === 'merging'
+                        ? 'Merging...'
+                        : `Chunk ${brdChunkProgress.currentChunk}/${brdChunkProgress.totalChunks}`}
+                    </span>
+                    <span className="text-[9px] text-[#45c4b0]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                      {brdChunkProgress.phase === 'merging'
+                        ? '100%'
+                        : `${Math.round((brdChunkProgress.currentChunk / brdChunkProgress.totalChunks) * 100)}%`}
+                    </span>
+                  </div>
+                  <div className="h-1 bg-[#1e2736] rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-[#45c4b0] rounded-full transition-all duration-500"
+                      style={{
+                        width: brdChunkProgress.phase === 'merging'
+                          ? '100%'
+                          : `${(brdChunkProgress.currentChunk / brdChunkProgress.totalChunks) * 100}%`,
+                      }}
+                    />
+                  </div>
+                </div>
               )}
             </div>
           </div>

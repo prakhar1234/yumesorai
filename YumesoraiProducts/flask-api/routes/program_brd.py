@@ -4,10 +4,16 @@ import json
 import logging
 import re
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from config import Config
-from services.brd_cache import get_cached_brd, save_brd_cache, check_brd_freshness, delete_cached_brd
+from services.brd_cache import (
+    get_cached_brd, save_brd_cache, check_brd_freshness, delete_cached_brd,
+    find_cached_chunk_brd, save_chunk_brd,
+)
+from services.brd_memory import ChunkMemory, build_chunked_system_blocks
+from services.brd_merger import merge_brd_sections
+from services.cobol_chunker import needs_chunking, chunk_program
 from services.code_edits_cache import save_code_edits
 from services.github_files import _parse_github_url
 from services.llm_provider import get_provider, get_model_from_request
@@ -62,12 +68,222 @@ SYSTEM_PROMPT = (
     "Return ONLY the JSON object, no markdown fences, no commentary."
 )
 
+# Maximum number of chunks we'll attempt (prevents runaway on enormous programs)
+MAX_CHUNKS = 20
+
 
 def _extract_program_id(file_path: str) -> tuple[str, str]:
     """Extract program_name and program_id from a file path."""
     program_name = file_path.split("/")[-1] if "/" in file_path else file_path
     program_id = program_name.replace(".cbl", "").replace(".CBL", "")
     return program_name, program_id
+
+
+def _number_lines_offset(content: str, start_line: int) -> str:
+    """Number lines starting from start_line so chunk lines map to original program.
+
+    Prefixes each line with 'Lnnn: ' where nnn is the original line number.
+    """
+    numbered = []
+    for i, line in enumerate(content.splitlines()):
+        numbered.append(f"L{start_line + i}: {line}")
+    return "\n".join(numbered)
+
+
+def _generate_single_pass(provider, program_content, file_path, repo_url):
+    """Run the original single-pass BRD generation (for small programs).
+
+    Returns the parsed sections dict.
+    """
+    user_prompt = f"File: {file_path}\n\n```cobol\n{program_content}\n```"
+    if repo_url:
+        user_prompt = f"Repository: {repo_url}\n{user_prompt}"
+
+    if hasattr(provider, "client") and hasattr(provider, "model"):
+        collected = []
+        with provider.client.messages.stream(
+            model=provider.model,
+            max_tokens=65536,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_prompt}],
+        ) as stream:
+            for text in stream.text_stream:
+                collected.append(text)
+        raw = "".join(collected).strip()
+    else:
+        result = provider.analyze(SYSTEM_PROMPT, user_prompt)
+        raw = str(result)
+
+    cleaned = re.sub(r"^```(?:json)?\s*", "", raw)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+def _generate_chunk_sections(provider, chunk, memory, file_path, repo_url):
+    """Generate BRD sections for a single chunk with memory context.
+
+    Returns the parsed sections dict for this chunk.
+    """
+    numbered_content = _number_lines_offset(chunk.content, chunk.start_line)
+    system_prompt = build_chunked_system_blocks(
+        numbered_content, file_path, repo_url, chunk, memory, SYSTEM_PROMPT
+    )
+
+    user_prompt = (
+        f"File: {file_path} (chunk {chunk.index + 1} of {chunk.total_chunks}, "
+        f"lines {chunk.start_line}-{chunk.end_line})\n\n"
+        f"```cobol\n{numbered_content}\n```"
+    )
+    if repo_url:
+        user_prompt = f"Repository: {repo_url}\n{user_prompt}"
+
+    if hasattr(provider, "client") and hasattr(provider, "model"):
+        collected = []
+        with provider.client.messages.stream(
+            model=provider.model,
+            max_tokens=65536,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+        ) as stream:
+            for text in stream.text_stream:
+                collected.append(text)
+        raw = "".join(collected).strip()
+    else:
+        result = provider.analyze(system_prompt, user_prompt)
+        raw = str(result)
+
+    cleaned = re.sub(r"^```(?:json)?\s*", "", raw)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+def _sse_event(event: str, data: dict) -> str:
+    """Format a Server-Sent Event."""
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def _generate_chunked_sse(provider, program_content, file_path, repo_url,
+                          owner, repo, program_id, program_name, commit_sha, branch):
+    """Generator that yields SSE events for chunked BRD generation.
+
+    Processes chunks sequentially (each needs memory from previous),
+    emitting progress events, then merges and emits the final BRD.
+    """
+    chunks = chunk_program(program_content)
+
+    if len(chunks) > MAX_CHUNKS:
+        yield _sse_event("error", {
+            "error": f"Program requires {len(chunks)} chunks, exceeding maximum of {MAX_CHUNKS}. "
+                     "Program may be too large for analysis."
+        })
+        return
+
+    total_chunks = len(chunks)
+    yield _sse_event("start", {
+        "total": 7,
+        "chunked": True,
+        "total_chunks": total_chunks,
+    })
+
+    memory = ChunkMemory()
+    chunk_sections_list: list[dict] = []
+
+    for chunk in chunks:
+        yield _sse_event("chunk_start", {
+            "chunk": chunk.index,
+            "total_chunks": total_chunks,
+            "lines": f"{chunk.start_line}-{chunk.end_line}",
+            "context": chunk.structural_context,
+        })
+
+        # Check chunk cache for resumption
+        cached_sections = None
+        if owner and repo:
+            cached_sections = find_cached_chunk_brd(
+                owner, repo, file_path, program_content, chunk.index
+            )
+
+        if cached_sections:
+            logger.info(
+                "Using cached chunk %d for %s/%s file=%s",
+                chunk.index, owner, repo, file_path,
+            )
+            sections = cached_sections
+        else:
+            try:
+                sections = _generate_chunk_sections(
+                    provider, chunk, memory, file_path, repo_url
+                )
+                # Cache the chunk result
+                if owner and repo:
+                    save_chunk_brd(
+                        owner, repo, file_path, program_content,
+                        chunk.index, sections,
+                    )
+            except json.JSONDecodeError as e:
+                logger.error("Chunk %d JSON parse error: %s", chunk.index, e)
+                yield _sse_event("chunk_error", {
+                    "chunk": chunk.index,
+                    "error": f"Failed to parse chunk {chunk.index + 1} response: {str(e)}",
+                })
+                # Use empty sections for this chunk and continue
+                sections = {}
+            except Exception as e:
+                logger.error("Chunk %d generation error: %s", chunk.index, e, exc_info=True)
+                yield _sse_event("chunk_error", {
+                    "chunk": chunk.index,
+                    "error": f"Chunk {chunk.index + 1} failed: {str(e)}",
+                })
+                sections = {}
+
+        # Update memory with this chunk's discoveries
+        memory.update_from_sections(sections)
+        chunk_sections_list.append(sections)
+
+        yield _sse_event("chunk_done", {
+            "chunk": chunk.index,
+            "chunks_completed": chunk.index + 1,
+            "total_chunks": total_chunks,
+        })
+
+    # --- Merge phase ---
+    yield _sse_event("merging", {"total_chunks": total_chunks})
+
+    merged_sections = merge_brd_sections(chunk_sections_list)
+
+    brd_data = {
+        "program_id": program_id,
+        "program_name": program_name,
+        "sections": merged_sections,
+        "chunked": True,
+        "total_chunks": total_chunks,
+    }
+
+    # Save final merged BRD to cache
+    generated_at = ""
+    if owner and repo and commit_sha and branch:
+        save_brd_cache(
+            owner, repo, branch, program_id, commit_sha, file_path, brd_data
+        )
+        fresh = get_cached_brd(owner, repo, branch, program_id)
+        if fresh:
+            generated_at = fresh.get("generated_at", "")
+
+    # Emit final sections as standard events (backward-compatible)
+    section_keys = list(merged_sections.keys())
+    for i, key in enumerate(section_keys):
+        yield _sse_event("section", {
+            "key": key,
+            "value": merged_sections[key],
+            "completed": i + 1,
+            "total": len(section_keys),
+        })
+
+    yield _sse_event("done", {
+        "brd": brd_data,
+        "cached": False,
+        "generated_at": generated_at,
+    })
 
 
 @program_brd_bp.route("/api/program-brd", methods=["POST"])
@@ -81,8 +297,8 @@ def program_brd():
         commit_sha (str, optional): Current commit SHA for cache freshness.
         branch (str, optional): Branch name for cache key.
 
-    Returns:
-        JSON with a "brd" object, "cached" boolean, and "generated_at" timestamp.
+    For small programs, returns JSON directly.
+    For large programs requiring chunking, returns an SSE stream.
     """
     data = request.get_json(silent=True)
     if data is None:
@@ -100,7 +316,6 @@ def program_brd():
     program_name, program_id = _extract_program_id(file_path)
 
     # --- Cache lookup ---
-    # Only attempt cache if we have enough info to key on
     owner, repo = None, None
     if repo_url and commit_sha and branch:
         try:
@@ -121,36 +336,34 @@ def program_brd():
                 "generated_at": cached.get("generated_at", ""),
             })
 
-    # --- Generate via LLM ---
-    user_prompt = f"File: {file_path}\n\n```cobol\n{program_content}\n```"
-    if repo_url:
-        user_prompt = f"Repository: {repo_url}\n{user_prompt}"
+    # --- Check if chunking is needed ---
+    if needs_chunking(program_content):
+        logger.info(
+            "Program %s requires chunking (%d lines)",
+            program_id, program_content.count("\n") + 1,
+        )
+        try:
+            provider = get_provider(Config, model_override=get_model_from_request())
+        except Exception as e:
+            logger.error("Provider init error: %s", e, exc_info=True)
+            return jsonify({"error": f"BRD generation failed: {str(e)}"}), 500
 
+        return Response(
+            stream_with_context(_generate_chunked_sse(
+                provider, program_content, file_path, repo_url,
+                owner, repo, program_id, program_name, commit_sha, branch,
+            )),
+            mimetype="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    # --- Single-pass generation (unchanged for small programs) ---
     try:
         provider = get_provider(Config, model_override=get_model_from_request())
-
-        if hasattr(provider, "client") and hasattr(provider, "model"):
-            # Anthropic provider
-            collected = []
-            with provider.client.messages.stream(
-                model=provider.model,
-                max_tokens=65536,
-                system=SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": user_prompt}],
-            ) as stream:
-                for text in stream.text_stream:
-                    collected.append(text)
-            raw = "".join(collected).strip()
-        else:
-            # Fallback: use analyze and extract text
-            result = provider.analyze(SYSTEM_PROMPT, user_prompt)
-            raw = str(result)
-
-        # Strip markdown fences if the LLM wrapped the JSON
-        cleaned = re.sub(r"^```(?:json)?\s*", "", raw)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-
-        sections = json.loads(cleaned)
+        sections = _generate_single_pass(provider, program_content, file_path, repo_url)
 
         brd_data = {
             "program_id": program_id,
@@ -158,13 +371,11 @@ def program_brd():
             "sections": sections,
         }
 
-        # --- Save to cache ---
         generated_at = ""
         if owner and repo and commit_sha and branch:
             save_brd_cache(
                 owner, repo, branch, program_id, commit_sha, file_path, brd_data
             )
-            # Read back the generated_at from what we just saved
             fresh = get_cached_brd(owner, repo, branch, program_id)
             if fresh:
                 generated_at = fresh.get("generated_at", "")
@@ -176,7 +387,7 @@ def program_brd():
         })
 
     except json.JSONDecodeError as e:
-        logger.error("BRD JSON parse error: %s\nRaw: %s", e, raw[:500] if 'raw' in dir() else 'N/A')
+        logger.error("BRD JSON parse error: %s", e)
         return jsonify({"error": f"Failed to parse BRD response as JSON: {str(e)}"}), 502
 
     except Exception as e:

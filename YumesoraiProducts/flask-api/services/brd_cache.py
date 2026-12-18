@@ -1,6 +1,7 @@
 """Server-side disk cache for generated BRD documents."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -9,6 +10,7 @@ from datetime import datetime, timezone
 logger = logging.getLogger(__name__)
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), "..", "data", "brd_cache")
+CHUNK_DIR = os.path.join(CACHE_DIR, "chunks")
 
 
 def _cache_path(owner: str, repo: str, branch: str, program_id: str) -> str:
@@ -127,3 +129,90 @@ def check_brd_freshness(
     result["updates_available"] = not is_fresh
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# Chunk-level caching (for resumable chunked BRD generation)
+# ---------------------------------------------------------------------------
+
+def _content_hash(content: str) -> str:
+    """Compute a stable hash of content for chunk cache keys."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+
+
+def _chunk_cache_path(
+    owner: str, repo: str, file_path: str, content_hash: str, chunk_index: int
+) -> str:
+    """Build the cache file path for a specific chunk result."""
+    safe_file = file_path.replace("/", "__").replace("\\", "__")
+    safe_name = f"{owner}__{repo}__{safe_file}__{content_hash}__chunk{chunk_index}.json"
+    return os.path.join(CHUNK_DIR, safe_name)
+
+
+def find_cached_chunk_brd(
+    owner: str, repo: str, file_path: str, full_content: str, chunk_index: int
+) -> dict | None:
+    """Look up a cached chunk BRD result for resumption.
+
+    The cache key includes a hash of the full program content, so stale
+    chunks from a previous version are automatically missed.
+
+    Args:
+        owner: Repository owner.
+        repo: Repository name.
+        file_path: Source file path.
+        full_content: The full program content (for hashing).
+        chunk_index: 0-based chunk index.
+
+    Returns:
+        Cached chunk sections dict, or None if not found.
+    """
+    ch = _content_hash(full_content)
+    path = _chunk_cache_path(owner, repo, file_path, ch, chunk_index)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("sections")
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning("Failed to read chunk cache %s: %s", path, e)
+        return None
+
+
+def save_chunk_brd(
+    owner: str,
+    repo: str,
+    file_path: str,
+    full_content: str,
+    chunk_index: int,
+    sections: dict,
+) -> None:
+    """Save a single chunk's BRD sections to disk for resumption.
+
+    Args:
+        owner: Repository owner.
+        repo: Repository name.
+        file_path: Source file path.
+        full_content: The full program content (for hashing).
+        chunk_index: 0-based chunk index.
+        sections: The BRD sections dict for this chunk.
+    """
+    os.makedirs(CHUNK_DIR, exist_ok=True)
+    ch = _content_hash(full_content)
+    path = _chunk_cache_path(owner, repo, file_path, ch, chunk_index)
+    data = {
+        "chunk_index": chunk_index,
+        "content_hash": ch,
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "sections": sections,
+    }
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        logger.info(
+            "Saved chunk %d cache for %s/%s file=%s",
+            chunk_index, owner, repo, file_path,
+        )
+    except OSError as e:
+        logger.warning("Failed to save chunk cache: %s", e)
