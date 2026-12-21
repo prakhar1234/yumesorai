@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { RadClient } from '@/components/demystifier/RadClient';
+import { RadDashboard } from '@/components/demystifier/rad/RadDashboard';
 
 export const metadata: Metadata = {
   title: 'RAD | Yumesorai',
@@ -7,5 +7,5 @@ export const metadata: Metadata = {
 };
 
 export default function RadPage() {
-  return <RadClient />;
+  return <RadDashboard />;
 }
