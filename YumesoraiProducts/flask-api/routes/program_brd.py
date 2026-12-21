@@ -3,6 +3,9 @@
 import json
 import logging
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
@@ -22,6 +25,78 @@ logger = logging.getLogger(__name__)
 
 program_brd_bp = Blueprint("program_brd", __name__)
 
+SECTION_KEYS = [
+    "purpose",
+    "business_rules",
+    "data_inputs_outputs",
+    "processing_logic",
+    "dependencies",
+    "error_handling",
+    "downstream_effects",
+]
+
+SECTION_DESCRIPTIONS = {
+    "purpose": (
+        'An array with one traceable item: the program summary, with code_references '
+        'pointing to the key paragraphs that define the program\'s purpose (e.g. PROGRAM-ID, '
+        'main SECTION, top-level PERFORM).'
+    ),
+    "business_rules": (
+        'An array of traceable items, one per business rule (validations, thresholds, '
+        'conditions, routing logic). Each must cite the exact COBOL paragraph and lines '
+        'that implement the rule.'
+    ),
+    "data_inputs_outputs": (
+        'An object with "inputs" and "outputs" keys, each an array of traceable items '
+        'describing a file, database table, queue, or copybook, with code_references to the '
+        'relevant FD, SELECT, EXEC SQL, or COPY statements.'
+    ),
+    "processing_logic": (
+        'An array of traceable items describing each step of the main processing flow, '
+        'from initialization through termination.'
+    ),
+    "dependencies": (
+        'An array of traceable items, one per external program, copybook, vendor module, '
+        'CICS transaction, or DB2 table dependency.'
+    ),
+    "error_handling": (
+        'An array of traceable items, one per error-handling mechanism (abend handling, '
+        'error flags, rollback, logging).'
+    ),
+    "downstream_effects": (
+        'An array of traceable items, one per downstream system, process, or report '
+        'affected by this program\'s output.'
+    ),
+}
+
+# Per-section system rules (shared prefix for all 7 calls; the program is cached)
+SECTION_RULES = (
+    "You are a senior COBOL business analyst writing one section of a Business "
+    "Requirements Document (BRD) for the COBOL program below, with full code "
+    "traceability. Every statement must be traceable back to the actual COBOL source.\n\n"
+    "Each traceable item has this shape:\n"
+    "{\n"
+    '  "statement": "English description of the business logic",\n'
+    '  "code_references": [\n'
+    '    {"paragraph": "2100-VALIDATE-RECORD", "lines": "129-131", '
+    '"snippet": "       2100-VALIDATE-RECORD.\\n           MOVE \'Y\' TO WS-VALID-FLAG"}\n'
+    "  ]\n"
+    "}\n\n"
+    "The full BRD has these sections (you will be asked for exactly one of them; "
+    "keep to its scope so sections do not repeat each other):\n"
+    + "".join(f'- "{key}": {desc}\n' for key, desc in SECTION_DESCRIPTIONS.items())
+    + "\nThe source is shown with each line prefixed by its line number as 'Lnnn: '.\n\n"
+    "Rules for code_references:\n"
+    '- "paragraph": The COBOL paragraph or section name.\n'
+    '- "lines": The line range taken from the \'Lnnn:\' prefixes (e.g. "129-131"). '
+    "Never count lines yourself and never use sequence numbers printed in columns 1-6 or 73-80.\n"
+    '- "snippet": 1 to 3 consecutive source lines quoted verbatim, WITHOUT the \'Lnnn: \' '
+    "prefix, preserving original indentation; the first line must be the first line of the "
+    "range. Do not reflow, merge or abbreviate lines.\n"
+    "- Every traceable item must have at least one code_reference.\n"
+)
+
+# Legacy full-program system prompt (for single-pass fallback)
 SYSTEM_PROMPT = (
     "You are a senior COBOL business analyst. Given the full source code of a COBOL "
     "program, produce a comprehensive Business Requirements Document (BRD) as a JSON "
@@ -68,6 +143,12 @@ SYSTEM_PROMPT = (
     "Return ONLY the JSON object, no markdown fences, no commentary."
 )
 
+SECTION_MAX_TOKENS = 16000
+# Started first so prompt-cache is written before the other 6 read it
+FIRST_SECTION = "business_rules"
+# How long to wait for the first call's first token before starting the rest
+FIRST_TOKEN_TIMEOUT_S = 90
+
 # Maximum number of chunks we'll attempt (prevents runaway on enormous programs)
 MAX_CHUNKS = 20
 
@@ -88,6 +169,78 @@ def _number_lines_offset(content: str, start_line: int) -> str:
     for i, line in enumerate(content.splitlines()):
         numbered.append(f"L{start_line + i}: {line}")
     return "\n".join(numbered)
+
+
+def _section_prompt(key: str) -> str:
+    """Build the user prompt asking the LLM for exactly one BRD section."""
+    return (
+        f'Write only the "{key}" section. Return ONLY a JSON object of the form '
+        f'{{"{key}": ...}} with no other keys, no markdown fences and no commentary.'
+    )
+
+
+def _parse_section(key: str, raw: str):
+    """Extract the section value from the model's JSON reply."""
+    cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip())
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    data = json.loads(cleaned)
+    if isinstance(data, dict) and key in data:
+        return data[key]
+    if isinstance(data, list):
+        return data
+    if key == "data_inputs_outputs" and isinstance(data, dict) and ("inputs" in data or "outputs" in data):
+        return data
+    raise ValueError(f'reply has no "{key}" section')
+
+
+def _run_one_section(client, model, system_blocks, key, signal_event=None):
+    """Run a single section LLM call. Returns (key, value, error).
+
+    If signal_event is provided, sets it once the first token streams
+    (so other sections know the prompt cache is warm).
+    """
+    started = time.monotonic()
+    try:
+        chunks: list[str] = []
+        with client.messages.stream(
+            model=model,
+            max_tokens=SECTION_MAX_TOKENS,
+            system=system_blocks,
+            messages=[{"role": "user", "content": _section_prompt(key)}],
+        ) as stream:
+            for text in stream.text_stream:
+                if signal_event is not None and not signal_event.is_set():
+                    signal_event.set()
+                chunks.append(text)
+        elapsed = round(time.monotonic() - started, 2)
+        value = _parse_section(key, "".join(chunks))
+        logger.info("BRD section %s: ok (%.1fs)", key, elapsed)
+        return key, value, None
+    except Exception as e:
+        elapsed = round(time.monotonic() - started, 2)
+        logger.error("BRD section %s: failed (%.1fs): %s", key, elapsed, e)
+        return key, None, str(e)
+    finally:
+        if signal_event is not None:
+            signal_event.set()
+
+
+def _build_system_blocks(numbered_program: str, file_path: str, repo_url: str,
+                         extra_context: str = "") -> list[dict]:
+    """Build system blocks for per-section calls. The program block uses prompt caching."""
+    rules = SECTION_RULES
+    if extra_context:
+        rules = rules + "\n" + extra_context
+
+    header = f"Repository: {repo_url}\n" if repo_url else ""
+    return [
+        {"type": "text", "text": rules},
+        {
+            "type": "text",
+            "text": f"{header}File: {file_path}\n\n```cobol\n{numbered_program}\n```",
+            "cache_control": {"type": "ephemeral"},
+        },
+    ]
 
 
 def _generate_single_pass(provider, program_content, file_path, repo_url):
@@ -119,42 +272,64 @@ def _generate_single_pass(provider, program_content, file_path, repo_url):
     return json.loads(cleaned)
 
 
-def _generate_chunk_sections(provider, chunk, memory, file_path, repo_url):
-    """Generate BRD sections for a single chunk with memory context.
+def _generate_chunk_parallel(client, model, chunk, memory, file_path, repo_url, on_section=None):
+    """Generate BRD sections for a single chunk using 7 parallel section calls.
 
-    Returns the parsed sections dict for this chunk.
+    Args:
+        client: Anthropic client.
+        model: Model name.
+        chunk: The Chunk dataclass.
+        memory: ChunkMemory from previous chunks.
+        file_path: Original file path.
+        repo_url: Repository URL.
+        on_section: Optional callback(key, value, error) called as each section finishes.
+
+    Returns:
+        Assembled sections dict for this chunk.
     """
+    from services.brd_memory import build_chunked_system_blocks as _build_memory_context
+
     numbered_content = _number_lines_offset(chunk.content, chunk.start_line)
-    system_prompt = build_chunked_system_blocks(
-        numbered_content, file_path, repo_url, chunk, memory, SYSTEM_PROMPT
+
+    # Build the memory/chunk context as extra text
+    memory_text = memory.to_prompt_text()
+    chunk_context = (
+        f"\n--- CHUNK CONTEXT ---\n"
+        f"This is chunk {chunk.index + 1} of {chunk.total_chunks}, "
+        f"covering lines {chunk.start_line}-{chunk.end_line} of the original program.\n"
+        f"Structural context: {chunk.structural_context}\n"
+        f"IMPORTANT: Use line numbers from the 'Lnnn:' prefixes — "
+        f"these are the original program line numbers. "
+        f"Lines in this chunk range from L{chunk.start_line} to L{chunk.end_line}.\n"
+        f"--- END CHUNK CONTEXT ---\n"
     )
+    if memory_text:
+        chunk_context = chunk_context + "\n" + memory_text
 
-    user_prompt = (
-        f"File: {file_path} (chunk {chunk.index + 1} of {chunk.total_chunks}, "
-        f"lines {chunk.start_line}-{chunk.end_line})\n\n"
-        f"```cobol\n{numbered_content}\n```"
-    )
-    if repo_url:
-        user_prompt = f"Repository: {repo_url}\n{user_prompt}"
+    system_blocks = _build_system_blocks(numbered_content, file_path, repo_url, chunk_context)
 
-    if hasattr(provider, "client") and hasattr(provider, "model"):
-        collected = []
-        with provider.client.messages.stream(
-            model=provider.model,
-            max_tokens=65536,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_prompt}],
-        ) as stream:
-            for text in stream.text_stream:
-                collected.append(text)
-        raw = "".join(collected).strip()
-    else:
-        result = provider.analyze(system_prompt, user_prompt)
-        raw = str(result)
+    first_token = threading.Event()
+    sections = {}
 
-    cleaned = re.sub(r"^```(?:json)?\s*", "", raw)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
-    return json.loads(cleaned)
+    with ThreadPoolExecutor(max_workers=len(SECTION_KEYS)) as pool:
+        # Start the first section alone (writes the prompt cache)
+        futures = [pool.submit(_run_one_section, client, model, system_blocks,
+                               FIRST_SECTION, first_token)]
+        # Wait for first token or timeout, then start the rest
+        first_token.wait(timeout=FIRST_TOKEN_TIMEOUT_S)
+        futures += [
+            pool.submit(_run_one_section, client, model, system_blocks, key, None)
+            for key in SECTION_KEYS if key != FIRST_SECTION
+        ]
+
+        for future in as_completed(futures):
+            key, value, error = future.result()
+            if on_section:
+                on_section(key, value, error)
+            if value is not None:
+                sections[key] = value
+
+    return sections
 
 
 def _sse_event(event: str, data: dict) -> str:
@@ -166,8 +341,9 @@ def _generate_chunked_sse(provider, program_content, file_path, repo_url,
                           owner, repo, program_id, program_name, commit_sha, branch):
     """Generator that yields SSE events for chunked BRD generation.
 
-    Processes chunks sequentially (each needs memory from previous),
-    emitting progress events, then merges and emits the final BRD.
+    Processes chunks sequentially (each needs memory from previous).
+    Within each chunk, 7 sections run in parallel with per-section SSE events,
+    so the user sees results within ~10-15s instead of waiting for the full chunk.
     """
     chunks = chunk_program(program_content)
 
@@ -187,6 +363,9 @@ def _generate_chunked_sse(provider, program_content, file_path, repo_url,
 
     memory = ChunkMemory()
     chunk_sections_list: list[dict] = []
+
+    # Check that we have an Anthropic provider for parallel section calls
+    is_anthropic = hasattr(provider, "client") and hasattr(provider, "model")
 
     for chunk in chunks:
         yield _sse_event("chunk_start", {
@@ -209,25 +388,106 @@ def _generate_chunked_sse(provider, program_content, file_path, repo_url,
                 chunk.index, owner, repo, file_path,
             )
             sections = cached_sections
-        else:
-            try:
-                sections = _generate_chunk_sections(
-                    provider, chunk, memory, file_path, repo_url
+            # Emit cached sections as chunk_section events
+            for i, (key, value) in enumerate(sections.items()):
+                yield _sse_event("chunk_section", {
+                    "key": key,
+                    "chunk": chunk.index,
+                    "completed": i + 1,
+                    "total": len(sections),
+                })
+        elif is_anthropic:
+            # --- Parallel 7-section generation (fast: ~30s to first result) ---
+            import queue as _queue
+            section_queue = _queue.Queue()
+
+            def _on_section(key, value, error):
+                section_queue.put((key, value, error))
+
+            # Run in a background thread so we can yield SSE events as they arrive
+            import threading as _threading
+            sections = {}
+            section_errors = {}
+
+            def _worker():
+                try:
+                    result = _generate_chunk_parallel(
+                        provider.client, provider.model, chunk, memory,
+                        file_path, repo_url, on_section=_on_section,
+                    )
+                    # Put a sentinel
+                    section_queue.put(None)
+                except Exception as exc:
+                    section_queue.put(("__fatal__", None, str(exc)))
+                    section_queue.put(None)
+
+            worker_thread = _threading.Thread(target=_worker, daemon=True)
+            worker_thread.start()
+
+            completed_count = 0
+            while True:
+                try:
+                    item = section_queue.get(timeout=15)
+                except _queue.Empty:
+                    # Send keepalive while waiting
+                    yield ": keep-alive\n\n"
+                    continue
+
+                if item is None:
+                    break
+
+                key, value, error = item
+                if key == "__fatal__":
+                    yield _sse_event("chunk_error", {
+                        "chunk": chunk.index,
+                        "error": f"Chunk {chunk.index + 1} failed: {error}",
+                    })
+                    break
+
+                completed_count += 1
+                if error:
+                    section_errors[key] = error
+                    yield _sse_event("chunk_section_error", {
+                        "key": key,
+                        "chunk": chunk.index,
+                        "error": error,
+                        "completed": completed_count,
+                        "total": len(SECTION_KEYS),
+                    })
+                else:
+                    sections[key] = value
+                    yield _sse_event("chunk_section", {
+                        "key": key,
+                        "chunk": chunk.index,
+                        "completed": completed_count,
+                        "total": len(SECTION_KEYS),
+                    })
+
+            worker_thread.join(timeout=5)
+
+            # Cache the chunk result
+            if sections and owner and repo:
+                save_chunk_brd(
+                    owner, repo, file_path, program_content,
+                    chunk.index, sections,
                 )
-                # Cache the chunk result
+        else:
+            # Fallback: single-call generation for non-Anthropic providers
+            try:
+                numbered_content = _number_lines_offset(chunk.content, chunk.start_line)
+                system_prompt = build_chunked_system_blocks(
+                    numbered_content, file_path, repo_url, chunk, memory, SECTION_RULES
+                )
+                user_prompt = f"File: {file_path}\n\n```cobol\n{numbered_content}\n```"
+                if repo_url:
+                    user_prompt = f"Repository: {repo_url}\n{user_prompt}"
+                result = provider.analyze(system_prompt, user_prompt)
+                sections = result if isinstance(result, dict) else json.loads(str(result))
                 if owner and repo:
                     save_chunk_brd(
                         owner, repo, file_path, program_content,
                         chunk.index, sections,
                     )
-            except json.JSONDecodeError as e:
-                logger.error("Chunk %d JSON parse error: %s", chunk.index, e)
-                yield _sse_event("chunk_error", {
-                    "chunk": chunk.index,
-                    "error": f"Failed to parse chunk {chunk.index + 1} response: {str(e)}",
-                })
-                # Use empty sections for this chunk and continue
-                sections = {}
             except Exception as e:
                 logger.error("Chunk %d generation error: %s", chunk.index, e, exc_info=True)
                 yield _sse_event("chunk_error", {

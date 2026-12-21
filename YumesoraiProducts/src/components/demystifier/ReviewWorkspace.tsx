@@ -369,6 +369,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
     totalChunks: number;
     lines: string;
     phase: 'chunking' | 'merging' | 'done';
+    sectionsCompleted: number;
+    sectionsTotal: number;
   } | null>(null);
 
   const [brdGeneratedAt, setBrdGeneratedAt] = useState<string>('');
@@ -776,22 +778,42 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                     totalChunks: parsed.total_chunks,
                     lines: parsed.lines,
                     phase: 'chunking',
+                    sectionsCompleted: 0,
+                    sectionsTotal: 7,
                   });
                   setBrdLoadingStage(
                     `Analyzing chunk ${parsed.chunk + 1} of ${parsed.total_chunks}`
                   );
-                  setBrdLoadingDetail(`Lines ${parsed.lines}`);
+                  setBrdLoadingDetail(`Lines ${parsed.lines} · 0/7 sections`);
+                  break;
+
+                case 'chunk_section':
+                  setBrdChunkProgress(prev => prev ? {
+                    ...prev,
+                    sectionsCompleted: parsed.completed,
+                    sectionsTotal: parsed.total,
+                  } : null);
+                  setBrdLoadingDetail(
+                    `Lines ${(brdChunkProgress?.lines) || '...'} · ${parsed.completed}/${parsed.total} sections · ${parsed.key}`
+                  );
+                  break;
+
+                case 'chunk_section_error':
+                  setBrdChunkProgress(prev => prev ? {
+                    ...prev,
+                    sectionsCompleted: parsed.completed,
+                  } : null);
                   break;
 
                 case 'chunk_done':
                   setBrdChunkProgress(prev => prev ? {
                     ...prev,
                     currentChunk: parsed.chunks_completed,
+                    sectionsCompleted: 0,
                   } : null);
                   break;
 
                 case 'chunk_error':
-                  // Non-fatal: show briefly but continue
                   setBrdLoadingDetail(
                     `Warning: chunk ${parsed.chunk + 1} had issues, continuing...`
                   );
@@ -1473,7 +1495,8 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                 </p>
               )}
               {brdChunkProgress && (
-                <div className="w-full max-w-[200px] mt-2">
+                <div className="w-full max-w-[220px] mt-2">
+                  {/* Chunk-level progress */}
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-[9px] text-[#5b6577]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
                       {brdChunkProgress.phase === 'merging'
@@ -1483,19 +1506,37 @@ export function ReviewWorkspace({ repoUrl, initialSources, initialCached, commit
                     <span className="text-[9px] text-[#45c4b0]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
                       {brdChunkProgress.phase === 'merging'
                         ? '100%'
-                        : `${Math.round((brdChunkProgress.currentChunk / brdChunkProgress.totalChunks) * 100)}%`}
+                        : `${Math.round(((brdChunkProgress.currentChunk - 1 + brdChunkProgress.sectionsCompleted / brdChunkProgress.sectionsTotal) / brdChunkProgress.totalChunks) * 100)}%`}
                     </span>
                   </div>
                   <div className="h-1 bg-[#1e2736] rounded-full overflow-hidden">
                     <div
-                      className="h-full bg-[#45c4b0] rounded-full transition-all duration-500"
+                      className="h-full bg-[#45c4b0] rounded-full transition-all duration-300"
                       style={{
                         width: brdChunkProgress.phase === 'merging'
                           ? '100%'
-                          : `${(brdChunkProgress.currentChunk / brdChunkProgress.totalChunks) * 100}%`,
+                          : `${((brdChunkProgress.currentChunk - 1 + brdChunkProgress.sectionsCompleted / brdChunkProgress.sectionsTotal) / brdChunkProgress.totalChunks) * 100}%`,
                       }}
                     />
                   </div>
+                  {/* Section-level progress within current chunk */}
+                  {brdChunkProgress.phase === 'chunking' && brdChunkProgress.sectionsTotal > 0 && (
+                    <div className="flex items-center justify-between mt-1.5">
+                      <span className="text-[8px] text-[#3d4a5c]" style={{ fontFamily: "'IBM Plex Mono', monospace" }}>
+                        sections
+                      </span>
+                      <div className="flex gap-[2px]">
+                        {Array.from({ length: brdChunkProgress.sectionsTotal }, (_, i) => (
+                          <div
+                            key={i}
+                            className={`w-[14px] h-[3px] rounded-sm transition-colors duration-300 ${
+                              i < brdChunkProgress.sectionsCompleted ? 'bg-[#45c4b0]' : 'bg-[#1e2736]'
+                            }`}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
