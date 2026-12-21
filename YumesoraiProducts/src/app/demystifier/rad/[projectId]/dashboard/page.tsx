@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import { RadDeployDashboard } from '@/components/demystifier/rad/RadDeployDashboard';
+import { redirect } from 'next/navigation';
 
 export const metadata: Metadata = {
   title: 'RAD Dashboard | Yumesorai',
@@ -8,6 +8,6 @@ export const metadata: Metadata = {
 export default async function RadDashboardPage({
   params,
 }: { params: Promise<{ projectId: string }> }) {
-  const { projectId } = await params;
-  return <RadDeployDashboard projectId={projectId} />;
+  await params;
+  redirect('/demystifier');
 }
